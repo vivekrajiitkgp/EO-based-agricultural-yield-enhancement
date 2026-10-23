@@ -1,0 +1,40 @@
+# credentials: never commit
+*key*.json
+*.pem
+credentials*.yml
+!credentials.yml.template
+# data and run products
+downloads/
+dml_inputs/
+dml_outputs*/
+logs/
+catboost_info/
+*.tif
+*.parquet
+# python / OS
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+venv/
+
+# local secrets and scientific outputs
+.env
+.env.*
+*.p12
+*.pfx
+*.zip
+*.csv
+*.geojson
+*.gpkg
+*.nc
+*.h5
+*.hdf5
+*.pkl
+*.joblib
+*.log
+outputs/
+figures/
+service-account*.json
+*credentials*.json
+secrets*.json
