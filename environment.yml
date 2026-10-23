@@ -1,0 +1,108 @@
+name: agri_causal_ml
+
+channels:
+  - conda-forge
+  - defaults
+
+dependencies:
+  # -------------------------------------------------------------------------
+  # Core Python
+  # -------------------------------------------------------------------------
+  - python=3.11
+
+  # -------------------------------------------------------------------------
+  # Google Earth Engine
+  # -------------------------------------------------------------------------
+  - conda-forge::earthengine-api>=0.1.390
+
+  # -------------------------------------------------------------------------
+  # Geospatial
+  # -------------------------------------------------------------------------
+  - conda-forge::geopandas>=0.14
+  - conda-forge::rasterio>=1.3
+  - conda-forge::shapely>=2.0
+  - conda-forge::pyproj>=3.6
+  - conda-forge::fiona>=1.9
+  - conda-forge::xarray>=2024.1
+  - conda-forge::rioxarray>=0.15       # xarray + rasterio bridge for GeoTIFF I/O
+  - conda-forge::dask>=2024.2.0        # parallel / out-of-core array computation
+  - conda-forge::dask-jobqueue>=0.8    # Dask on HPC/SLURM if needed
+  - conda-forge::distributed>=2024.2.0 # Dask distributed scheduler
+  - conda-forge::zarr>=2.16            # chunked array storage format for xarray
+  - conda-forge::bottleneck>=1.3       # fast xarray nan-aware reductions
+  - conda-forge::flox>=0.9             # fast xarray groupby operations
+  - conda-forge::netcdf4>=1.6          # NetCDF I/O backend for xarray
+
+  # -------------------------------------------------------------------------
+  # Scientific computing
+  # -------------------------------------------------------------------------
+  - conda-forge::numpy>=1.26
+  - conda-forge::scipy>=1.11
+  - conda-forge::pandas>=2.1
+  - conda-forge::scikit-learn>=1.4     # nuisance models for DML (RF, GBM, ElasticNet)
+  - conda-forge::statsmodels>=0.14     # OLS, residual diagnostics
+
+  - conda-forge::geemap>=0.30.0         # GEE + interactive map visualisation
+  - conda-forge::leafmap>=0.30.0        # lightweight geemap companion
+
+  # -------------------------------------------------------------------------
+  # Visualisation
+  # -------------------------------------------------------------------------
+  - conda-forge::matplotlib>=3.8
+  - conda-forge::seaborn>=0.13
+  - conda-forge::contextily>=1.4       # basemap tiles for effect maps
+  - conda-forge::mapclassify>=2.6      # choropleth classification schemes
+
+  # -------------------------------------------------------------------------
+  # Notebooks & development
+  # -------------------------------------------------------------------------
+  - conda-forge::jupyterlab>=4.0
+  - conda-forge::ipywidgets>=8.1
+  - conda-forge::tqdm>=4.66
+  - conda-forge::pyyaml>=6.0
+
+  # -------------------------------------------------------------------------
+  # Pip-only dependencies
+  # -------------------------------------------------------------------------
+  - pip
+  - pip:
+    # GEE ImageCollection → xarray Dataset (no intermediate export needed)
+    - xee>=0.0.14
+    # Causal ML — DML, causal forests, CATE estimation
+    - econml>=0.15.1
+    # Causal graph construction and refutation tests
+    - dowhy>=0.11
+    # Lightweight wrapper for EconML / DoWhy workflows
+    - causalml>=0.15.0
+    # Harmonic regression utilities
+    - pyextremes>=2.3.0
+    # SHAP for nuisance model interpretability
+    - shap>=0.44.0
+
+# -------------------------------------------------------------------------
+# Setup instructions
+# -------------------------------------------------------------------------
+# 1. Create the environment:
+#       conda env create -f environment.yml
+#
+# 2. Activate:
+#       conda activate agri_causal_ml
+#
+# 3. Authenticate GEE (first time only):
+#       earthengine authenticate
+#
+# 4. Run the pipeline:
+#       cd agri-causal-enfield
+#       python run_pipeline.py --project your-gee-project-id --dry-run
+#
+# 5. (Optional) Launch a local Dask dashboard for monitoring large jobs:
+#       from dask.distributed import Client
+#       client = Client()           # starts local cluster
+#       print(client.dashboard_link)
+#
+# Notes:
+#   - econml requires Microsoft Visual C++ build tools on Windows.
+#     On Linux/macOS no additional build dependencies are needed.
+#   - xee requires GEE authentication before use (step 3 above).
+#   - For HPC/SLURM environments, replace Client() with
+#     dask_jobqueue.SLURMCluster() — see dask-jobqueue docs.
