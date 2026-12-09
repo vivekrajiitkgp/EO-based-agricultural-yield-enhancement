@@ -10,7 +10,7 @@ quality. Three assumption classes are checked:
     OVERLAP (positivity)
         Every unit must have a non-zero probability of receiving each
         treatment level. Violations mean some grid cells are always
-        treated or always untreated — causal effects are not identified
+        treated or always untreated: causal effects are not identified
         there. Diagnosed via propensity score distribution and
         min/max treatment probability checks.
 
@@ -95,7 +95,7 @@ class DiagnosticsReport:
         if n_fail > 0:
             print("  Action required: address FAIL items before proceeding.")
         elif n_warn > 0:
-            print("  Proceed with caution — review WARN items.")
+            print("  Proceed with caution: review WARN items.")
         else:
             print("  All checks passed.")
         print("="*60)
@@ -111,7 +111,7 @@ def _check_overlap_continuous(T_col, X, treatment_name, verbose):
     estimated by a gradient boosting regressor.
 
     Overlap is assessed by the distribution of predicted propensity
-    scores — extreme values near 0 or 1 indicate positivity violations.
+    scores: extreme values near 0 or 1 indicate positivity violations.
     """
     prop = cross_val_predict(
         GradientBoostingRegressor(n_estimators=100, random_state=42),
@@ -137,7 +137,7 @@ def _check_overlap_binary(T_col, X, treatment_name, verbose):
     """
     For binary treatments: check overlap via logistic regression
     propensity scores. Extreme scores indicate near-deterministic
-    treatment assignment — a positivity violation.
+    treatment assignment: a positivity violation.
 
     If the treatment has only one observed class (e.g. a proxy that
     never fires in a given AOI, such as cover_crop_proxy in a
@@ -239,7 +239,7 @@ def _standardised_mean_diff(X, T_binary):
     SMD = (mean_treated - mean_control) / pooled_std
 
     |SMD| < 0.1  → good balance
-    |SMD| 0.1–0.2 → mild imbalance (warn)
+    |SMD| 0.1-0.2 → mild imbalance (warn)
     |SMD| > 0.2  → substantial imbalance (fail)
     """
     treated = X[T_binary == 1]
@@ -312,7 +312,7 @@ def check_balance(data, verbose=True):
 def check_residual_orthogonality(data, residuals, verbose=True):
     """
     Check that nuisance residuals are approximately uncorrelated with
-    confounders X — the Neyman orthogonality condition of DML.
+    confounders X: the Neyman orthogonality condition of DML.
 
     For each residual column, computes Spearman correlation with each
     confounder and flags variables with |correlation| > 0.1.

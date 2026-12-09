@@ -38,3 +38,4 @@ figures/
 service-account*.json
 *credentials*.json
 secrets*.json
+.pytest_cache/

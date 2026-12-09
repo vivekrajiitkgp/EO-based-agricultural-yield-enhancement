@@ -1,340 +1,223 @@
 """
 dml/data.py
 -----------
-Data loading and preprocessing for the DML causal inference stage.
+Load a prepared table (prepare_dml_input.py) and build the estimation data
+for pipeline v2.
 
-Loads the parcel-level CSV exported by the GEE pipeline and prepares
-a clean feature matrix ready for nuisance model fitting.
+    spec="v2"      v2 proxies from the building blocks (dml/proxies.py),
+                   v2 adjustment set (pre-season harmonics, weather,
+                   land-cover composition, soil, terrain, season effects,
+                   measurement counts)
+    spec="legacy"  the v1 proxies and the v1 adjustment set (full-period
+                   harmonics, soil, terrain). On a v2 table these come from
+                   the lg_* and fp_* columns, so legacy and v2 can be
+                   estimated on the same rows.
 
-Responsibilities:
-    - Load exported CSV(s) from Google Drive or local path
-    - Separate band groups into feature matrix X, treatments T, outcomes Y
-    - Apply standard scaling to continuous features
-    - Encode binary treatments as {0, 1}
-    - Attach spatial coordinates for cross-fitting fold assignment
-    - Basic data quality checks (missingness, range, duplicates)
+x_spec can be set separately ("v2" or "legacy") to separate the effect of
+the new adjustment set from the effect of the new proxies.
 
-Output:
-    A named tuple ParcelData with fields:
-        X        — pd.DataFrame  confounders / adjustment set
-        T        — pd.DataFrame  treatment proxies (one column per treatment)
-        Y        — pd.DataFrame  outcome variables (one column per outcome)
-        coords   — pd.DataFrame  longitude, latitude
-        meta     — pd.DataFrame  parcel ID and season year
-        df_raw   — pd.DataFrame  full unmodified dataframe
-
-Usage:
-    from dml.data import load_parcel_data
-
-    data = load_parcel_data("cyprus_agri_parcels_2021_v1.csv")
-    print(data.X.shape, data.T.shape, data.Y.shape)
+The v1 loader is kept as dml/data_legacy.py (used by run_dml_legacy.py).
 """
 
-import pandas as pd
-import numpy as np
-from pathlib import Path
+import os
 from collections import namedtuple
+
+import numpy as np
+import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from bands import (PRE_HARMONIC_BANDS, FP_HARMONIC_BANDS, LEGACY_HARMONIC_BANDS,
+                   CLIMATE_BANDS, SOIL_BANDS, TERRAIN_BANDS)
+from dml import proxies as P
+from dml.sample import (make_cell_id, restrict_sample, missingness_report,
+                        spatial_impute, add_leads)
 
-# ---------------------------------------------------------------------------
-# Band group definitions
-# — must match band names produced by stack.py
-# ---------------------------------------------------------------------------
+LANDCOVER_X = ["lc_tree", "lc_shrub", "lc_grass", "lc_crop", "lc_built",
+               "lc_bare", "lc_water", "lc_wetland", "wc_tempcrops",
+               "wc_wintercereals"]
+MEASUREMENT_X = ["n_peak", "n_late", "n_early", "n_fert"]
 
-TREATMENT_COLS = [
-    "irrigation_proxy",
-    "sowing_doy",
-    "cover_crop_proxy",
-    "fertilisation_proxy",
-    "rotation_proxy",
-]
-
-OUTCOME_COLS = [
-    "peak_evi",
-    "ndvi_integral",
-    "greenup_rate",
-]
-
-COORD_COLS = ["longitude", "latitude"]
-
-SOIL_COLS = ["bdod", "cec", "clay", "sand", "soc", "phh2o"]
-
-TERRAIN_COLS = ["elevation", "slope", "aspect"]
-
-# Harmonic coefficient columns are identified by suffix pattern
-HARMONIC_SUFFIXES = ["_c0", "_c1", "_cos1", "_sin1", "_cos2", "_sin2"]
-
-# Columns to exclude from the confounder matrix X
-EXCLUDE_FROM_X = TREATMENT_COLS + OUTCOME_COLS + COORD_COLS + [
-    "system:index", ".geo", "season_year", "parcel_id",
-]
+_FIELDS = ["X", "T", "Y", "coords", "meta", "df_raw",
+           "cell_id", "x_groups", "extra_x", "leads",
+           "flow", "missingness", "imputation", "proxy_info",
+           "spec", "x_spec", "binary"]
+ParcelData = namedtuple("ParcelData", _FIELDS, defaults=(None,) * 11)
 
 
-# ---------------------------------------------------------------------------
-# Named tuple for clean return type
-# ---------------------------------------------------------------------------
-
-ParcelData = namedtuple("ParcelData", ["X", "T", "Y", "coords", "meta", "df_raw"])
+def _is_v2_table(df):
+    return "lg_peak_evi" in df.columns and "pre_NDVI_c0" in df.columns
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def _x_groups(df, x_spec, seasons):
+    if x_spec == "legacy":
+        harm = (FP_HARMONIC_BANDS if FP_HARMONIC_BANDS[0] in df
+                else LEGACY_HARMONIC_BANDS)
+        return {"phenology_full_period": [c for c in harm if c in df],
+                "soil": [c for c in SOIL_BANDS if c in df],
+                "terrain": [c for c in TERRAIN_BANDS if c in df]}
+    groups = {
+        "phenology_pre_season": [c for c in PRE_HARMONIC_BANDS if c in df],
+        "weather": [c for c in CLIMATE_BANDS if c in df],
+        "land_cover": [c for c in LANDCOVER_X if c in df],
+        "soil": [c for c in SOIL_BANDS if c in df],
+        "terrain": [c for c in TERRAIN_BANDS if c in df],
+        "measurement": [c for c in MEASUREMENT_X if c in df],
+    }
+    if len(seasons) > 1:
+        groups["season"] = [f"season_{int(s)}" for s in sorted(seasons)[1:]]
+    return groups
 
-def _identify_harmonic_cols(df):
-    """Return all columns whose name ends with a harmonic coefficient suffix."""
-    return [c for c in df.columns
-            if any(c.endswith(s) for s in HARMONIC_SUFFIXES)]
 
-
-def _check_data_quality(df, verbose=True):
+def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
+                     proxy_spec=None, min_cropland=None, max_water=0.5,
+                     scale_X=True, impute="spatial", max_rows=None, seed=42,
+                     verbose=True, df=None, outcomes=None,
+                     crop_source="max", max_tree=None):
     """
-    Run basic quality checks and report issues.
-    Does not raise — reports warnings only so the pipeline continues.
-    """
-    issues = []
-
-    # Missingness
-    miss_frac = df.isnull().mean()
-    high_miss = miss_frac[miss_frac > 0.05]
-    if not high_miss.empty:
-        issues.append(f"High missingness (>5%) in: {list(high_miss.index)}")
-
-    # Duplicate rows
-    n_dupes = df.duplicated().sum()
-    if n_dupes > 0:
-        issues.append(f"{n_dupes} duplicate rows detected.")
-
-    # Treatment range checks
-    for col in ["irrigation_proxy", "cover_crop_proxy", "fertilisation_proxy"]:
-        if col in df.columns:
-            if df[col].min() < 0 or df[col].max() > 1:
-                issues.append(f"{col} outside [0, 1]: "
-                               f"[{df[col].min():.3f}, {df[col].max():.3f}]")
-
-    if df["sowing_doy"].between(1, 365).mean() < 0.95:
-        issues.append("sowing_doy: >5% of values outside [1, 365]")
-
-    if verbose:
-        if issues:
-            print("[data] Quality warnings:")
-            for iss in issues:
-                print(f"       - {iss}")
-        else:
-            print("[data] Quality checks passed.")
-
-    return issues
-
-
-# ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
-
-def load_parcel_data(
-    csv_path,
-    season_year=None,
-    scale_X=True,
-    drop_missing=True,
-    verbose=True,
-):
-    """
-    Load and preprocess the parcel-level covariate CSV.
-
     Parameters
     ----------
-    csv_path : str or Path
-        Path to the CSV file exported by the GEE pipeline.
-        Can also be a list of paths to merge multiple seasons.
-    season_year : int, optional
-        If provided, filters to a single season. Use when loading
-        a multi-season CSV.
-    scale_X : bool
-        If True, applies StandardScaler to continuous confounder
-        columns. Default True.
-    drop_missing : bool
-        If True, drops rows with any missing values after column
-        selection. Default True.
-    verbose : bool
-        Print progress and quality check results. Default True.
-
-    Returns
-    -------
-    ParcelData
-        Named tuple with X, T, Y, coords, meta, df_raw.
+    csv_path : str or Path, or list of them
+    spec : "v2" | "legacy"
+        Proxy definitions.
+    x_spec : "v2" | "legacy" | None
+        Adjustment set; defaults to `spec`.
+    proxy_spec : dml.proxies.ProxySpec, optional
+        Thresholds of the v2 proxies.
+    min_cropland : float
+        Cropland-fraction restriction (v2 tables only). Default 0.5 for
+        spec="v2" and 0.0 for spec="legacy".
+    impute : "spatial" | "median"
+    max_rows : int, optional
+        Whole-cell subsample cap; AGRI_MAX_ROWS is honoured when unset.
+    df : DataFrame, optional
+        Already-loaded table (used by the sensitivity runner).
+    outcomes : list of str, optional
+        Keep only these outcome columns. The sample then requires only these
+        outcomes to be observed, so an outcome with a seasonal data gap
+        (greenup_rate) does not remove rows from the other outcomes. Names
+        not defined by the chosen spec are ignored; if none match, all
+        outcomes of the spec are kept.
     """
-    # --- Load ---
-    if isinstance(csv_path, (list, tuple)):
-        df = pd.concat([pd.read_csv(p) for p in csv_path], ignore_index=True)
+    x_spec = x_spec or spec
+    if df is None:
+        paths = csv_path if isinstance(csv_path, (list, tuple)) else [csv_path]
+        df = pd.concat([pd.read_csv(p) for p in paths], ignore_index=True)
     else:
-        df = pd.read_csv(csv_path)
-
+        df = df.copy()
     if verbose:
-        print(f"[data] Loaded {len(df):,} parcels, {df.shape[1]} columns.")
+        print(f"[data] Loaded {len(df):,} rows x {df.shape[1]} columns.")
+    v2_table = _is_v2_table(df)
+    if spec == "v2" and not v2_table:
+        raise ValueError("spec='v2' needs a v2 export (lg_* and pre_* columns); "
+                         "use spec='legacy' or run_dml_legacy.py for v1 tables.")
+    if x_spec == "v2" and not v2_table:
+        raise ValueError("x_spec='v2' needs a v2 export.")
+    if "season_year" not in df:
+        df["season_year"] = 0
 
-    df_raw = df.copy()
-
-    # --- Filter season ---
-    if season_year is not None and "season_year" in df.columns:
+    if season_year is not None:
         df = df[df["season_year"] == season_year].copy()
+
+    if min_cropland is None:
+        min_cropland = 0.5 if spec == "v2" else 0.0
+
+    if max_rows is None and os.environ.get("AGRI_MAX_ROWS"):
+        try:
+            max_rows = int(os.environ["AGRI_MAX_ROWS"])
+        except ValueError:
+            pass
+
+    # --- proxies --------------------------------------------------------
+    if spec == "v2":
+        T, Y, info = P.build_v2(df, proxy_spec)
+        extra = {k: v for k, v in P.TREATMENT_EXTRA_X.items()
+                 if (proxy_spec or P.ProxySpec()).fert_condition_on_ndvi}
+        binary = sorted(P.BINARY_TREATMENTS)
+    else:
+        T, Y, info = P.build_legacy(df)
+        extra = {}
+        binary = ["cover_crop_proxy"]
+    for b in binary:
+        if b in T:
+            T[b] = T[b].round()
+    if outcomes:
+        keep_y = [o for o in outcomes if o in Y.columns]
+        if keep_y:
+            Y = Y[keep_y]
         if verbose:
-            print(f"[data] Filtered to season {season_year}: {len(df):,} parcels.")
+            print(f"[data] outcomes: {list(Y.columns)}")
 
-    # --- Quality checks ---
-    _check_data_quality(df, verbose=verbose)
+    cell_all = make_cell_id(df)
+    leads_all = add_leads(df, T, cell_all)
 
-    # --- Selective missingness handling ---
-    # Outcome and treatment columns are essential: drop any row where these
-    # are missing, since causal estimation is impossible without them.
-    # Confounder columns (harmonics, soil, terrain) are imputed with the
-    # column median, preserving pixels with partial satellite coverage.
-    # This makes the pipeline robust for AOIs with spatially variable
-    # cloud cover, sparse vegetation, or missing soil data tiles.
-    if drop_missing:
-        before = len(df)
+    # --- sample ---------------------------------------------------------
+    df, T, Y, flow = restrict_sample(df, T, Y, min_cropland=min_cropland,
+                                     max_water=max_water, max_rows=max_rows,
+                                     seed=seed, verbose=verbose,
+                                     crop_source=crop_source, max_tree=max_tree)
+    cell_id = make_cell_id(df)
+    leads = leads_all.loc[df.index]
 
-        # Identify essential vs imputable columns
-        essential_cols = OUTCOME_COLS + TREATMENT_COLS
-        essential_cols = [c for c in essential_cols if c in df.columns]
-        imputable_cols  = [c for c in df.columns
-                           if c not in essential_cols + ["pixel_y", "pixel_x"]]
+    # --- adjustment set -------------------------------------------------
+    seasons = sorted(int(s) for s in df["season_year"].unique())
+    if x_spec == "v2" and len(seasons) > 1:
+        dummies = pd.DataFrame({f"season_{s}": (df["season_year"] == s).astype(float)
+                                for s in seasons[1:]}, index=df.index)
+        df = pd.concat([df, dummies], axis=1)
+    groups = _x_groups(df, x_spec, seasons)
+    x_cols = [c for g in groups.values() for c in g]
+    extra_cols = sorted({c for v in extra.values() for c in v})
+    X = df[x_cols + [c for c in extra_cols if c not in x_cols]].astype(float)
 
-        # Drop rows where any essential column is missing
-        df = df.dropna(subset=essential_cols)
-        dropped_essential = before - len(df)
-        if verbose and dropped_essential > 0:
-            print(f"[data] Dropped {dropped_essential:,} rows with missing "
-                  f"outcome or treatment values.")
-
-        # Impute remaining missing values in confounder columns with column median
-        impute_before = df[imputable_cols].isnull().sum().sum()
-        if impute_before > 0:
-            df[imputable_cols] = df[imputable_cols].fillna(
-                df[imputable_cols].median()
-            )
-            if verbose:
-                n_cols_imputed = (df[imputable_cols].isnull().sum() == 0).sum()
-                print(f"[data] Imputed {impute_before:,} missing confounder "
-                      f"values with column medians.")
-
-    # --- Identify harmonic columns ---
-    harmonic_cols = _identify_harmonic_cols(df)
-
-    # --- Build confounder matrix X ---
-    # X = harmonics + soil + terrain
-    # Coordinates are kept separate (used for cross-fitting folds, not as confounders)
-    x_cols = harmonic_cols + SOIL_COLS + TERRAIN_COLS
-    x_cols = [c for c in x_cols if c in df.columns]
-    X = df[x_cols].copy()
+    miss = missingness_report(X, df["season_year"])
+    if impute == "spatial":
+        X, imp = spatial_impute(X, df["longitude"].values, df["latitude"].values,
+                                df["season_year"].values)
+    else:
+        imp = pd.DataFrame({"variable": X.columns,
+                            "n_missing": X.isna().sum().values,
+                            "filled_knn": 0,
+                            "filled_median": X.isna().sum().values})
+        X = X.fillna(X.median())
+    # one missingness indicator per group that had any missing value
+    for g, cols in list(groups.items()):
+        m = miss.set_index("variable").reindex(cols)["missing_all"].fillna(0)
+        if (m > 0).any() and g != "season":
+            name = f"miss_{g}"
+            ind = df[cols].isna().any(axis=1).astype(float)
+            if ind.std() > 0:
+                X[name] = ind.values
+                groups.setdefault("missing_indicators", []).append(name)
 
     if scale_X:
-        scaler = StandardScaler()
-        X = pd.DataFrame(
-            scaler.fit_transform(X),
-            columns=X.columns,
-            index=X.index,
-        )
-        if verbose:
-            print(f"[data] Confounder matrix X scaled: {X.shape}")
+        X = pd.DataFrame(StandardScaler().fit_transform(X), columns=X.columns,
+                         index=X.index)
 
-    # --- Treatment matrix T ---
-    t_cols = [c for c in TREATMENT_COLS if c in df.columns]
-    T = df[t_cols].copy()
-
-    # Ensure binary treatments are integer {0, 1}
-    for col in ["cover_crop_proxy"]:
-        if col in T.columns:
-            T[col] = T[col].round().astype(int)
-
+    coords = df[["longitude", "latitude"]].copy()
+    meta = df[["season_year"]].copy()
     if verbose:
-        print(f"[data] Treatment matrix T: {T.shape}  {list(T.columns)}")
+        n_cells = int(cell_id.nunique())
+        print(f"[data] spec={spec} x_spec={x_spec}  rows={len(df):,}  "
+              f"unique cells={n_cells:,}  seasons={seasons}")
+        print(f"[data] X: {X.shape[1]} columns in groups "
+              + ", ".join(f"{g}={len(c)}" for g, c in groups.items()))
+        if extra:
+            print(f"[data] treatment-specific covariates: {extra}")
 
-    # --- Outcome matrix Y ---
-    y_cols = [c for c in OUTCOME_COLS if c in df.columns]
-    Y = df[y_cols].copy()
-
-    if verbose:
-        print(f"[data] Outcome matrix Y:   {Y.shape}  {list(Y.columns)}")
-
-    # --- Spatial coordinates ---
-    coord_cols = [c for c in COORD_COLS if c in df.columns]
-    coords = df[coord_cols].copy()
-
-    # --- Metadata ---
-    meta_cols = [c for c in ["parcel_id", "season_year", "system:index"]
-                 if c in df.columns]
-    meta = df[meta_cols].copy() if meta_cols else pd.DataFrame(index=df.index)
-
-    if verbose:
-        print(f"\n[data] Summary:")
-        print(f"       Confounders X : {X.shape[1]} columns")
-        print(f"       Treatments  T : {T.shape[1]} columns")
-        print(f"       Outcomes    Y : {Y.shape[1]} columns")
-        print(f"       Parcels       : {len(X):,}")
-
-    return ParcelData(
-        X=X, T=T, Y=Y,
-        coords=coords,
-        meta=meta,
-        df_raw=df_raw,
-    )
+    return ParcelData(X=X, T=T, Y=Y, coords=coords, meta=meta, df_raw=df,
+                      cell_id=cell_id, x_groups=groups, extra_x=extra,
+                      leads=leads, flow=flow, missingness=miss,
+                      imputation=imp, proxy_info=info, spec=spec,
+                      x_spec=x_spec, binary=binary)
 
 
-# ---------------------------------------------------------------------------
-# Multi-season loader
-# ---------------------------------------------------------------------------
-
-def load_all_seasons(data_dir, seasons=None, **kwargs):
-    """
-    Load and concatenate parcel CSVs for all available seasons.
-
-    Parameters
-    ----------
-    data_dir : str or Path
-        Directory containing exported CSV files.
-    seasons : list of int, optional
-        Season years to load. Loads all found CSVs if None.
-    **kwargs
-        Passed through to load_parcel_data().
-
-    Returns
-    -------
-    ParcelData
-        Combined data across all seasons.
-    """
-    data_dir = Path(data_dir)
-    pattern  = "cyprus_agri_parcels_*_v*.csv"
-    files    = sorted(data_dir.glob(pattern))
-
-    if seasons:
-        files = [f for f in files
-                 if any(str(yr) in f.name for yr in seasons)]
-
-    if not files:
-        raise FileNotFoundError(
-            f"No parcel CSV files found in {data_dir} matching {pattern}"
-        )
-
-    print(f"[data] Found {len(files)} CSV file(s): {[f.name for f in files]}")
-    return load_parcel_data(files, **kwargs)
+def base_x_columns(data):
+    """Adjustment-set columns shared by all treatments (no extras)."""
+    extra = {c for v in (data.extra_x or {}).values() for c in v}
+    return [c for c in data.X.columns if c not in extra]
 
 
-# ---------------------------------------------------------------------------
-# Sanity check
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        print("Usage: python -m dml.data <path_to_parcel_csv>")
-        sys.exit(1)
-
-    data = load_parcel_data(sys.argv[1], verbose=True)
-
-    print("\nFirst 3 rows of X:")
-    print(data.X.head(3).to_string())
-    print("\nFirst 3 rows of T:")
-    print(data.T.head(3).to_string())
-    print("\nFirst 3 rows of Y:")
-    print(data.Y.head(3).to_string())
+def x_columns_for(data, treatment):
+    base = base_x_columns(data)
+    return base + [c for c in (data.extra_x or {}).get(treatment, [])
+                   if c in data.X.columns]

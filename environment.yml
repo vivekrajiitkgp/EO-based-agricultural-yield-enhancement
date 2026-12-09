@@ -39,7 +39,11 @@ dependencies:
   - conda-forge::numpy>=1.26
   - conda-forge::scipy>=1.11
   - conda-forge::pandas>=2.1
-  - conda-forge::scikit-learn>=1.4     # nuisance models for DML (RF, GBM, ElasticNet)
+  - conda-forge::scikit-learn>=1.4     # nuisance models for DML (RF, GBM, HGB, ElasticNet)
+  - conda-forge::catboost>=1.2         # CatBoost base learner of the stacking ensemble
+  - conda-forge::joblib>=1.4           # process parallelism, streamed task results
+  - conda-forge::threadpoolctl>=3.1    # caps native threads inside worker processes
+  - conda-forge::tabulate>=0.9         # markdown tables in RESULTS.md
   - conda-forge::statsmodels>=0.14     # OLS, residual diagnostics
 
   - conda-forge::geemap>=0.30.0         # GEE + interactive map visualisation
@@ -68,7 +72,7 @@ dependencies:
   - pip:
     # GEE ImageCollection → xarray Dataset (no intermediate export needed)
     - xee>=0.0.14
-    # Causal ML — DML, causal forests, CATE estimation
+    # Causal ML: DML, causal forests, CATE estimation
     - econml>=0.15.1
     # Causal graph construction and refutation tests
     - dowhy>=0.11
@@ -105,4 +109,4 @@ dependencies:
 #     On Linux/macOS no additional build dependencies are needed.
 #   - xee requires GEE authentication before use (step 3 above).
 #   - For HPC/SLURM environments, replace Client() with
-#     dask_jobqueue.SLURMCluster() — see dask-jobqueue docs.
+#     dask_jobqueue.SLURMCluster(): see dask-jobqueue docs.

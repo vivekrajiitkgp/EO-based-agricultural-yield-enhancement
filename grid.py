@@ -11,11 +11,11 @@ pixels within each cell into summary statistics:
     mean, median, stdDev, min, max
 
 This converts the raw 10m pixel time series into a tractable tabular
-dataset at the chosen resolution (10m–1000m), suitable for DML fitting.
+dataset at the chosen resolution (10m-1000m), suitable for DML fitting.
 
 At 500m resolution each cell aggregates 50×50 = 2,500 S2 pixels.
 At 250m each cell aggregates 25×25 = 625 pixels. The median is the
-primary statistic used as DML input — it is robust to outliers from
+primary statistic used as DML input: it is robust to outliers from
 residual cloud contamination and field boundary effects.
 
 The output is an ee.Image with one band per (input band × statistic),
@@ -78,7 +78,7 @@ def _aggregate_collection(collection, bands, aoi, scale_m):
     ee.Image
         Multi-band image with bands named {band}_{reducer}.
     """
-    # Step 1: Temporal median composite — collapses to single image
+    # Step 1: Temporal median composite: collapses to single image
     temporal_median = collection.select(bands).median()
 
     # Step 2: Spatial aggregation via reduceResolution
@@ -103,7 +103,7 @@ def _aggregate_collection(collection, bands, aoi, scale_m):
     reducer_names = GRID_REDUCERS   # ["mean","median","stdDev","min","max"]
     new_names = [f"{b}_{r}" for b in input_bands for r in reducer_names]
 
-    # GEE names them as {band}_mean, {band}_median, etc. — rename for clarity
+    # GEE names them as {band}_mean, {band}_median, etc.: rename for clarity
     return aggregated.rename(new_names)
 
 
@@ -133,7 +133,7 @@ def build_grid_collection(
     aoi : ee.Geometry
         Area of interest from RuntimeConfig.
     scale_m : int
-        Grid resolution in metres (10–1000).
+        Grid resolution in metres (10-1000).
     apply_cereal_mask : bool
         If True, masks output to ESA World Cereal cropland pixels.
 
@@ -176,7 +176,7 @@ def build_grid_collection(
 def estimate_cell_count(aoi, scale_m):
     """
     Estimate the number of grid cells for the given AOI and resolution.
-    Uses a fast approximate area calculation — no pixel iteration.
+    Uses a fast approximate area calculation: no pixel iteration.
 
     Returns approximate cell count as a Python int.
     """
@@ -196,10 +196,10 @@ def print_grid_summary(aoi, scale_m):
     print(f"[grid] Est. cells    : {n_cells:,}")
 
     if n_cells > 5_000_000:
-        print("[grid] Warning: >5M cells — consider increasing resolution "
+        print("[grid] Warning: >5M cells: consider increasing resolution "
               "to 250m or 500m for DML fitting.")
     elif n_cells < 500:
-        print("[grid] Warning: <500 cells — consider decreasing resolution "
+        print("[grid] Warning: <500 cells: consider decreasing resolution "
               "for sufficient DML sample size.")
 
 

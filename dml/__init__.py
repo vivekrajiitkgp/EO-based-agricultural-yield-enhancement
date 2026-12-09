@@ -1,10 +1,13 @@
-# dml package — Double/Debiased Machine Learning causal inference stage
-# Runs locally in Python after GEE export. Requires the agri_causal_ml
-# conda environment (see environment.yml).
+# dml package: Double/Debiased Machine Learning stage.
+# Runs locally in Python after the Earth Engine export (see environment.yml).
 #
-# Execution order:
-#   data.py → folds.py → nuisance.py → estimator.py →
-#   diagnostics.py → refutation.py → maps.py
-
-from .data  import load_parcel_data, load_all_seasons
-from .folds import assign_folds, spatial_kfold, print_fold_summary
+# Pipeline v2 (run_dml.py):
+#   proxies.py -> sample.py -> data.py -> folds.py -> nuisance.py ->
+#   inference.py -> estimator.py -> refutation.py / sensitivity.py ->
+#   heterogeneity.py -> validation.py -> maps.py
+# Pipeline v1 (run_dml_legacy.py):
+#   data_legacy.py -> folds.py -> nuisance.py -> estimator_legacy.py ->
+#   diagnostics.py -> refutation_legacy.py -> maps.py
+#
+# Submodules are imported on demand so that the estimation core runs on a
+# machine without the geospatial stack (geopandas, rasterio, econml).

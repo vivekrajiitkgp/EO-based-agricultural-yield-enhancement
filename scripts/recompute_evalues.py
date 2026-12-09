@@ -24,8 +24,8 @@ from types import SimpleNamespace
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dml.data import load_parcel_data          # noqa: E402
-from dml.refutation import evalue_sensitivity  # noqa: E402
+from dml.data_legacy import load_parcel_data   # noqa: E402
+from dml.refutation_legacy import evalue_sensitivity  # noqa: E402
 
 
 def main():

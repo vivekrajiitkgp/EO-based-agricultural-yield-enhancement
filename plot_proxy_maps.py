@@ -87,7 +87,7 @@ PROXY_DISPLAY = {
     "cover_crop_proxy": (
         "Greens", "Cover cropping probability (binary 0/1)",
         0.0, 1.0,
-        "NDVI presence during fallow window (Jul-Sep) excluding irrigated cells.\n"
+        "NDVI presence during fallow window (Jul to Sep) excluding irrigated cells.\n"
         "Value 1 indicates vegetated fallow consistent with cover cropping.\n"
         "Basis: Blickensdrfer et al. 2022; Witmer et al. 2021."
     ),
@@ -281,7 +281,7 @@ def plot_proxy_maps(input_dir, output_dir, aoi_name="aoi",
 
     for tif_path in tifs:
         year_str = tif_path.stem.split("_")[-2]  # e.g. "2021" from ...2021_v1
-        print(f"[proxy_maps] Season {year_str} — {tif_path.name}")
+        print(f"[proxy_maps] Season {year_str}: {tif_path.name}")
 
         # Individual proxy maps
         for proxy_name in target_proxies:

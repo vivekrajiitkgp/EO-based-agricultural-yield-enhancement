@@ -11,7 +11,7 @@ structured local folder hierarchy:
             ├── cyprus_agri_stack_2021_v1.tif
             └── cyprus_agri_stack_2022_v1.tif
 
-Uses gsutil with appropriately configured GCP credentials — no Drive API
+Uses gsutil with appropriately configured GCP credentials: no Drive API
 scopes required.
 
 GCS bucket: enfield-eos-agri-exports
@@ -34,7 +34,7 @@ GCS_PROJECT  = "enfield-eos"
 
 def download_exports(aoi, resolution, base_dir="downloads",
                      dry_run=False, verbose=True, key_file=None,
-                     bucket=GCS_BUCKET):
+                     bucket=GCS_BUCKET, match_aoi=False, version=None):
     gcs_prefix = f"gs://{bucket}/{aoi}/"
     local_dir  = Path(base_dir) / f"agri_causal_{aoi}" / f"{resolution}m"
 
@@ -83,13 +83,46 @@ def download_exports(aoi, resolution, base_dir="downloads",
         print(f"[download] No .tif files found at {gcs_prefix}")
         sys.exit(1)
 
+    # Pipeline-version filter: v1 (legacy) files end in _v1, v2 files in _v2.
+    # Both can live under the same AOI prefix; only one layout may be merged.
+    if version:
+        tag = f"_v{version}"
+        keep = [f for f in tif_files if tag in f.rsplit("/", 1)[-1]]
+        if verbose and len(keep) != len(tif_files):
+            print(f"[download] --version {version}: keeping {len(keep)} of "
+                  f"{len(tif_files)} object(s).")
+        tif_files = keep
+
+    # Stale-object guard: exports written before the AOI-aware naming fix
+    # were called cyprus_agri_stack_* whatever the AOI, so an AOI folder can
+    # still hold objects of another region. They are flagged, and skipped
+    # with --match-aoi.
+    aoi_slug = str(aoi).lower()
+    mismatched = [f for f in tif_files
+                  if aoi_slug not in f.rsplit("/", 1)[-1].lower()]
+    if mismatched:
+        print(f"\n[download] WARNING: {len(mismatched)} object(s) in {gcs_prefix} "
+              f"do not carry the AOI name '{aoi_slug}':")
+        for f in mismatched:
+            print(f"    {f.rsplit('/', 1)[-1]}")
+        if match_aoi:
+            tif_files = [f for f in tif_files if f not in mismatched]
+            print(f"[download] --match-aoi: skipping them.")
+        else:
+            print("[download] They will be downloaded; delete them at the source "
+                  "(gsutil rm ...) or re-run with --match-aoi.")
+
+    if not tif_files:
+        print("[download] Nothing left to download after filtering.")
+        sys.exit(1)
+
     if verbose:
         print(f"[download] Found {len(tif_files)} .tif file(s):")
         for f in tif_files:
             print(f"    {f}")
 
     if dry_run:
-        print("[download] Dry run — no files downloaded.")
+        print("[download] Dry run: no files downloaded.")
         return local_dir
 
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -130,6 +163,10 @@ if __name__ == "__main__":
                         help="Path to GCP service account JSON key file "
                              "for headless cluster auth.")
     parser.add_argument("--dry-run",    action="store_true")
+    parser.add_argument("--match-aoi",  action="store_true",
+                        help="Skip objects whose name lacks the AOI name.")
+    parser.add_argument("--version",    default=None, choices=["1", "2"],
+                        help="Only files of this pipeline version (_v1 or _v2).")
     args = parser.parse_args()
 
     download_exports(
@@ -140,4 +177,6 @@ if __name__ == "__main__":
         verbose    = True,
         key_file   = args.key_file,
         bucket     = args.bucket,
+        match_aoi  = args.match_aoi,
+        version    = args.version,
     )

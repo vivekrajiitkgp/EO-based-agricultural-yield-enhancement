@@ -5,12 +5,12 @@ Export utilities for the Cyprus Agricultural Causal ML Pipeline.
 
 Handles two export targets per season:
 
-    GeoTIFF raster stack  — full covariate stack as a multi-band GeoTIFF
+    GeoTIFF raster stack: full covariate stack as a multi-band GeoTIFF
                             exported to Google Cloud Storage or GEE asset
                             Used for spatial visualisation, QA, and
                             ATE/CATE map production after DML fitting
 
-    CSV parcel table      — covariate stack sampled at LPIS parcel
+    CSV parcel table: covariate stack sampled at LPIS parcel
                             centroids, exported as a CSV to Google Drive
                             Primary input for Python-side DML fitting
                             in scikit-learn / EconML
@@ -43,7 +43,7 @@ from config import EXPORT, SEASONS, EPSG
 
 PIPELINE_VERSION = "1"
 
-# Tile scale for large exports — reduces memory pressure in GEE
+# Tile scale for large exports: reduces memory pressure in GEE
 EXPORT_TILE_SCALE = 4
 GCS_BUCKET = os.environ.get("AGRI_GCS_BUCKET", "enfield-eos-agri-exports")
 
@@ -60,11 +60,13 @@ def _slug(aoi_name):
         return "cyprus"
     return str(aoi_name).lower().replace(" ", "_").replace("/", "_")
 
-def _asset_name(layer, season_year, aoi_name="agri"):
-    return f"{_slug(aoi_name)}_agri_{layer}_{season_year}_v{PIPELINE_VERSION}"
+def _asset_name(layer, season_year, aoi_name="agri", version=None):
+    return f"{_slug(aoi_name)}_agri_{layer}_{season_year}_v{version or PIPELINE_VERSION}"
 
-def _file_name(layer, season_year, aoi_name="agri"):
-    return f"{_slug(aoi_name)}_agri_{layer}_{season_year}_v{PIPELINE_VERSION}"
+def _file_name(layer, season_year, aoi_name="agri", version=None):
+    # v1 (legacy) exports keep the original name ..._v1; pipeline v2 writes
+    # ..._v2, so the two layouts can never be mixed by prepare_dml_input.py.
+    return f"{_slug(aoi_name)}_agri_{layer}_{season_year}_v{version or PIPELINE_VERSION}"
 
 
 # ---------------------------------------------------------------------------
@@ -73,22 +75,22 @@ def _file_name(layer, season_year, aoi_name="agri"):
 
 def export_stack_to_gcs(stack_img, season_year, aoi=None,
                         scale=1000, crs=None, aoi_name="agri",
-                        bucket=GCS_BUCKET):
+                        bucket=GCS_BUCKET, version=None, nodata=None):
     """
     Export the full covariate stack as a GeoTIFF to Google Cloud Storage.
     GCS is directly accessible via gsutil using the same EE credentials,
     avoiding the Drive API scope restrictions.
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     crs      = crs or EPSG
-    gcs_path = f"{aoi_name}/{_file_name('stack', season_year, aoi_name)}"
+    gcs_path = f"{aoi_name}/{_file_name('stack', season_year, aoi_name, version)}"
 
     # Cast all bands to Float32
     stack_img = stack_img.toFloat()
 
-    task = ee.batch.Export.image.toCloudStorage(
+    kwargs = dict(
         image           = stack_img,
-        description     = _file_name("stack", season_year, aoi_name),
+        description     = _file_name("stack", season_year, aoi_name, version),
         bucket          = bucket,
         fileNamePrefix  = gcs_path,
         region          = aoi,
@@ -97,6 +99,9 @@ def export_stack_to_gcs(stack_img, season_year, aoi=None,
         maxPixels       = EXPORT["max_pixels"],
         fileFormat      = EXPORT["file_format"],
     )
+    if nodata is not None:
+        kwargs["formatOptions"] = {"noData": float(nodata)}
+    task = ee.batch.Export.image.toCloudStorage(**kwargs)
 
     task.start()
     print(f"[export] GCS task submitted   : {task.id}  →  gs://{bucket}/{gcs_path}.tif")
@@ -104,18 +109,18 @@ def export_stack_to_gcs(stack_img, season_year, aoi=None,
 
 
 def export_stack_to_asset(stack_img, season_year, aoi=None,
-                          scale=1000, crs=None, aoi_name="agri"):
+                          scale=1000, crs=None, aoi_name="agri", version=None):
     """
     Export the full covariate stack as a GEE Image Asset.
     Deletes any existing asset at the target path before exporting,
     so re-runs on the same AOI/season never fail with 'cannot overwrite'.
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     crs          = crs or EPSG
     asset_folder = EXPORT["asset_folder"].format(
         gee_project="enfield-eos", aoi_name=aoi_name
     )
-    asset_id = f"{asset_folder}/{_asset_name('stack', season_year, aoi_name)}"
+    asset_id = f"{asset_folder}/{_asset_name('stack', season_year, aoi_name, version)}"
 
     # Create parent asset folder if it doesn't exist
     try:
@@ -129,14 +134,14 @@ def export_stack_to_asset(stack_img, season_year, aoi=None,
         ee.data.deleteAsset(asset_id)
         print(f"[export] Deleted existing asset: {asset_id}")
     except Exception:
-        pass   # asset doesn't exist yet — fine — continue
+        pass   # asset doesn't exist yet: fine: continue
 
     # Cast all bands to Float32
     stack_img = stack_img.toFloat()
 
     task = ee.batch.Export.image.toAsset(
         image=stack_img,
-        description=_asset_name("stack", season_year, aoi_name),
+        description=_asset_name("stack", season_year, aoi_name, version),
         assetId=asset_id,
         region=aoi,
         scale=scale,
@@ -199,6 +204,7 @@ def monitor_tasks(tasks, poll_interval=30):
         Seconds between status polls. Default 30.
     """
     pending = {t.id: t for t in tasks}
+    failed = []
     print(f"\n[monitor] Watching {len(pending)} task(s)...")
 
     while pending:
@@ -216,6 +222,7 @@ def monitor_tasks(tasks, poll_interval=30):
                 print(f"[monitor] FAILED    : {task_id}")
                 print(f"          Error     : {status.get('error_message', 'unknown')}")
                 completed.append(task_id)
+                failed.append(task_id)
             else:
                 print(f"[monitor] {state:12s}: {task_id}")
 
@@ -223,6 +230,7 @@ def monitor_tasks(tasks, poll_interval=30):
             del pending[task_id]
 
     print("[monitor] All tasks resolved.")
+    return failed
 
 
 def check_task_status(tasks):
@@ -254,6 +262,8 @@ def export_season(
     export_asset=True,
     export_drive=True,
     export_csv=True,
+    version=None,
+    nodata=None,
 ):
     """
     Submit all export tasks for one growing season.
@@ -285,13 +295,14 @@ def export_season(
     if export_asset:
         tasks.append(export_stack_to_asset(
             stack_img, season_year, aoi,
-            scale=scale, crs=crs, aoi_name=aoi_name,
+            scale=scale, crs=crs, aoi_name=aoi_name, version=version,
         ))
 
     if export_drive:
         tasks.append(export_stack_to_gcs(
             stack_img, season_year, aoi,
             scale=scale, crs=crs, aoi_name=aoi_name,
+            version=version, nodata=nodata,
         ))
 
     if export_csv and parcel_fc is not None:

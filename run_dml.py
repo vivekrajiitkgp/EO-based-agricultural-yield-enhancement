@@ -1,184 +1,230 @@
 """
 run_dml.py
 ----------
-Entry point for the DML causal inference stage.
+Estimation entry point of pipeline v2 (revised analysis).
 
-Takes the tabular CSV produced by prepare_dml_input.py and runs the
-full Double/Debiased ML pipeline end-to-end without any human
-intervention when called with appropriate flags.
+    python run_dml.py --input dml_inputs/paphos_100m_v2_all_seasons.csv \\
+        --output-dir dml_outputs_paphos_100m_v2 --scale-m 100 --country cyprus
 
-Execution order:
-    1. Load and preprocess parcel/grid data
-    2. Produce raw treatment proxy maps
-    3. Pre-estimation diagnostics (overlap, balance, covariate shift)
-    4. Fit nuisance models with geographic cross-fitting
-    5. Write per-learner R2 metrics to learner_metrics.csv
-    6. Post-estimation residual orthogonality check
-    7. Estimate ATE and CATE for all treatment-outcome pairs
-    8. Refutation tests (placebo, random confounder, subset stability,
-       E-value sensitivity bounds)
-    9. Produce and export all effect maps + raw proxy maps
+Stages (each prints its progress live)
+    1  data: v2 proxies, cropland sample, spatial imputation
+       -> sample_flow.csv, missingness.csv, imputation.csv, proxy_info.json
+    2  proxy checks -> proxy_windows.csv, proxy_validation.csv,
+       treatment_correlations.csv, diagnostics_circularity.csv
+    3  block size from residual variograms (unless --block-km is given)
+       -> variogram_ranges.csv, variograms.png
+    4  repeated spatially blocked cross-fitting -> nuisance_r2.csv,
+       nuisance_r2_by_partition.csv
+    5  average associations with block-clustered inference -> ate_results.csv,
+       ate_by_partition.csv
+    6  diagnostics: permutation placebo, future-treatment placebo, block
+       subsampling, omitted-variable sensitivity (and optionally a refit
+       placebo and the random-covariate check) -> robustness_*.csv
+    7  conditional estimates without coordinates, calibration tests ->
+       cate_summary.csv, heterogeneity_tests.csv, gates.csv, cells/*.csv, maps/
+    8  run record -> run_manifest.json, learner_settings.json, RESULTS.md
 
-Run from the repository root, e.g. for Paphos at 100 m:
-
-    python run_dml.py --input dml_inputs/paphos_100m_all_seasons.csv \\
-        --learner stacking4 --scale-m 100 --country cyprus \\
-        --output-dir dml_outputs_paphos_100m
-
-See README.md for the full command used for the Paphos analysis.
+The v1 entry point is run_dml_legacy.py. "--spec legacy" here estimates the
+v1 proxies with the v2 design (same rows, new inference), which isolates the
+effect of the new proxy definitions.
 """
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
-from dml.data        import load_parcel_data
-from dml.diagnostics import run_all_diagnostics
-from dml.nuisance    import fit_nuisance_models, nuisance_r2
-from dml.estimator   import fit_all_effects
-from dml.diagnostics import check_circularity
-from dml.refutation  import run_all_refutations
-from dml.maps        import produce_all_maps, plot_raw_treatment_maps
+import numpy as np
+import pandas as pd
 
-
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
-
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="ENFIELD: causal ML estimation from Earth observation proxies",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-
-    parser.add_argument(
-        "--input", "-i",
-        required=True,
-        help="Path to CSV produced by prepare_dml_input.py",
-    )
-    parser.add_argument(
-        "--output-dir", "-o",
-        default="dml_outputs",
-        help="Output directory for maps, CSVs, and reports",
-    )
-    parser.add_argument(
-        "--season",
-        type=int,
-        default=None,
-        help="Filter to a single season year (e.g. 2021). Uses all if omitted.",
-    )
-    parser.add_argument(
-        "--learner",
-        default="stacking4",
-        choices=["rf", "gbm", "elasticnet", "catboost",
-                 "stacking", "stacking4"],
-        help=(
-            "Nuisance model learner. "
-            "stacking4 (default) = RF + GBM + ElasticNet + CatBoost. "
-            "Use rf for fast verification runs."
-        ),
-    )
-    parser.add_argument(
-        "--n-jobs",
-        type=int,
-        default=-1,
-        help="Parallel workers for nuisance fitting (-1 = all cores).",
-    )
-    parser.add_argument(
-        "--grid-rows",
-        type=int,
-        default=4,
-        help="Spatial cross-fitting fold grid rows.",
-    )
-    parser.add_argument(
-        "--grid-cols",
-        type=int,
-        default=6,
-        help="Spatial cross-fitting fold grid columns.",
-    )
-    parser.add_argument(
-        "--n-placebo",
-        type=int,
-        default=20,
-        help="Number of placebo permutations for refutation.",
-    )
-    parser.add_argument(
-        "--n-subsets",
-        type=int,
-        default=10,
-        help="Number of 80% subsets for subset-stability refutation.",
-    )
-    parser.add_argument(
-        "--scale-m",
-        type=int,
-        default=1000,
-        help="Grid resolution in metres (used for GeoTIFF rasterisation).",
-    )
-    parser.add_argument(
-        "--no-cate",
-        action="store_true",
-        help="Skip CausalForestDML CATE estimation (ATE only, much faster).",
-    )
-    parser.add_argument(
-        "--no-refute",
-        action="store_true",
-        help="Skip refutation tests.",
-    )
-    parser.add_argument(
-        "--no-maps",
-        action="store_true",
-        help="Skip all map production.",
-    )
-    parser.add_argument(
-        "--no-raw-maps",
-        action="store_true",
-        help="Skip raw treatment proxy maps only (keep CATE maps).",
-    )
-    parser.add_argument(
-        "--no-geotiff",
-        action="store_true",
-        help="Skip GeoTIFF export (PNG maps only).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run diagnostics only, skip nuisance fitting and estimation.",
-    )
-    parser.add_argument(
-        "--country",
-        default=None,
-        help="Country for the map inset (e.g. cyprus, italy, spain). "
-             "If omitted, inferred from the AOI centroid.",
-    )
-    parser.add_argument(
-        "--second-stage",
-        choices=["insample", "identity"],
-        default="insample",
-        help="insample (default, used for the Paphos analysis): EconML partials X out "
-             "of the cross-fitted residuals once more, in-sample. identity: "
-             "residuals enter the final stage unchanged (sensitivity check).",
-    )
-    parser.add_argument(
-        "--refute-learner",
-        default=None,
-        help="Learner for the placebo and subset-stability refits "
-             "(default: same as --learner). The random-confounder test "
-             "always uses --learner.",
-    )
-
-    return parser.parse_args()
+from dml import proxies as P
+from dml.data import load_parcel_data
+from dml.estimator import (build_design, fit_main, effects_table, nuisance_summary,
+                           main_targets)
+from dml.folds import (local_xy_km, empirical_variogram, fit_exponential_range,
+                       choose_block_km, make_blocks, block_fold_assignments,
+                       splits_from_folds)
+from dml.nuisance import crossfit, learner_settings, LEARNERS
+from dml import refutation as R
+from dml import heterogeneity as H
+from dml.validation import (proxy_validation, treatment_correlations,
+                            outcome_treatment_correlations)
 
 
-def _write_manifest(args, out_dir, data=None):
-    """Record everything needed to tie an output folder to code and input."""
-    import hashlib, json, platform, subprocess, datetime
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="ENFIELD pipeline v2: DML on Earth-observation proxies",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--input", "-i", required=True)
+    p.add_argument("--output-dir", "-o", default="dml_outputs_v2")
+    p.add_argument("--spec", choices=["v2", "legacy"], default="v2",
+                   help="Proxy definitions.")
+    p.add_argument("--x-spec", choices=["v2", "legacy"], default=None,
+                   help="Adjustment set (default: same as --spec).")
+    p.add_argument("--season", type=int, default=None)
+    p.add_argument("--min-cropland", type=float, default=None,
+                   help="Cropland fraction restriction (default 0.5 for v2, 0 for legacy).")
+    p.add_argument("--max-water", type=float, default=0.5)
+    p.add_argument("--impute", choices=["spatial", "median"], default="spatial")
+    p.add_argument("--max-rows", type=int, default=None)
+    p.add_argument("--outcomes", nargs="+", default=None,
+                   help="Estimate only these outcomes; the sample then requires only "
+                        "these to be observed (e.g. --outcomes peak_evi ndvi_integral).")
+
+    g = p.add_argument_group("learners and design")
+    g.add_argument("--learner", default="stacking4h", choices=list(LEARNERS))
+    g.add_argument("--refute-learner", default="hgb", choices=list(LEARNERS),
+                   help="Learner for refits in the diagnostics (benchmarks, "
+                        "subsampling, lead placebo).")
+    g.add_argument("--folds", choices=["blocks", "tiles"], default="blocks")
+    g.add_argument("--block-km", default="auto",
+                   help="Block side in km, or 'auto' (from residual variograms).")
+    g.add_argument("--k", type=int, default=5, help="Folds per partition.")
+    g.add_argument("--reps", type=int, default=5, help="Random partitions.")
+    g.add_argument("--buffer-blocks", type=int, default=0)
+    g.add_argument("--grid-rows", type=int, default=4, help="--folds tiles only")
+    g.add_argument("--grid-cols", type=int, default=6, help="--folds tiles only")
+    g.add_argument("--n-jobs", type=int, default=-1)
+    g.add_argument("--seed", type=int, default=0)
+
+    q = p.add_argument_group("proxy thresholds (v2)")
+    q.add_argument("--irr-mode", choices=["summer_ndvi", "radar"], default="summer_ndvi")
+    q.add_argument("--wet-db", type=int, default=3)
+    q.add_argument("--onset-delta", type=float, default=0.10)
+    q.add_argument("--cover-mode", choices=["radar", "optical", "optical_screened"],
+                   default="radar")
+    q.add_argument("--cover-ndvi", type=float, default=0.25)
+    q.add_argument("--cover-vhvv-db", type=float, default=-7.0)
+    q.add_argument("--ccci-q", type=float, nargs=2, default=[0.05, 0.95])
+    q.add_argument("--no-ccci-clip", action="store_true")
+    q.add_argument("--no-fert-ndvi-adjust", action="store_true",
+                   help="Do not add same-window NDVI to the adjustment set of "
+                        "the fertilisation proxy.")
+
+    c = p.add_argument_group("diagnostics")
+    c.add_argument("--n-perm", type=int, default=1000)
+    c.add_argument("--n-placebo-refit", type=int, default=0)
+    c.add_argument("--n-subsets", type=int, default=20)
+    c.add_argument("--wcb-draws", type=int, default=1999)
+    c.add_argument("--no-lead", action="store_true")
+    c.add_argument("--no-ovb", action="store_true")
+    c.add_argument("--random-covariate", action="store_true")
+    c.add_argument("--no-refute", action="store_true", help="Skip stage 6.")
+
+    h = p.add_argument_group("conditional estimates and maps")
+    h.add_argument("--no-cate", action="store_true")
+    h.add_argument("--cate-coords", action="store_true",
+                   help="Add coordinates to the forest's effect modifiers (v1 behaviour).")
+    h.add_argument("--cate-trees", type=int, default=500)
+    h.add_argument("--cate-cal-trees", type=int, default=200)
+    h.add_argument("--no-calibration", action="store_true")
+    h.add_argument("--no-maps", action="store_true")
+    h.add_argument("--no-geotiff", action="store_true")
+    h.add_argument("--scale-m", type=int, default=100)
+    h.add_argument("--country", default=None)
+
+    p.add_argument("--fast", action="store_true",
+                   help="Quick check: hgb learner, 2 partitions, few draws.")
+    a = p.parse_args(argv)
+    if a.fast:
+        a.learner, a.reps, a.n_perm, a.n_subsets = "hgb", 2, 200, 3
+        a.wcb_draws, a.cate_trees, a.cate_cal_trees = 499, 100, 50
+    return a
+
+
+def _banner(msg):
+    print(f"\n{'=' * 72}\n  {msg}\n{'=' * 72}\n", flush=True)
+
+
+def _proxy_spec(a):
+    return P.ProxySpec(irr_mode=a.irr_mode, wet_db=a.wet_db, onset_delta=a.onset_delta,
+                       cover_mode=a.cover_mode, cover_ndvi=a.cover_ndvi,
+                       cover_vhvv_db=a.cover_vhvv_db, ccci_q=tuple(a.ccci_q),
+                       ccci_clip=not a.no_ccci_clip,
+                       fert_condition_on_ndvi=not a.no_fert_ndvi_adjust)
+
+
+def pilot_block_size(data, k, n_jobs, out_dir, seed=0, verbose=True):
+    """
+    Residual autocorrelation ranges of every nuisance target, from a quick
+    histogram-boosting cross-fit on 1 km blocks, and the block size derived
+    from them (folds.choose_block_km).
+    """
+    lon = data.coords["longitude"].values
+    lat = data.coords["latitude"].values
+    bid, bi, bj = make_blocks(lon, lat, 1.0)
+    folds = block_fold_assignments(bid, k=k, n_reps=1, seed=seed)[0]
+    X_sets, targets = main_targets(data)
+    cf = crossfit(X_sets, targets, [splits_from_folds(folds)], learner="hgb",
+                  n_jobs=n_jobs, verbose=verbose, label="pilot")
+    x, y = local_xy_km(lon, lat)
+    season = data.meta["season_year"].values
+    rows, curves = [], {}
+    for (rep, key), res in cf["res"].items():
+        parts = []
+        for s in np.unique(season):
+            m = season == s
+            parts.append(empirical_variogram(x[m], y[m], res[m], seed=seed))
+        vg = pd.concat(parts)
+        vg["gw"] = vg["gamma"] * vg["n_pairs"]
+        vg = vg.groupby("dist_km", as_index=False).agg(gw=("gw", "sum"), n_pairs=("n_pairs", "sum"))
+        vg["gamma"] = vg["gw"] / vg["n_pairs"]
+        fit = fit_exponential_range(vg)
+        rows.append({"adjustment_set": key[0], "variable": key[1], **fit})
+        curves[key] = (vg, fit)
+    rng = pd.DataFrame(rows)
+    block_km, note = choose_block_km(rng["range_km"].values, x, y, k=k)
+    rng.to_csv(out_dir / "variogram_ranges.csv", index=False)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        n = len(curves)
+        cols = 4
+        fig, axes = plt.subplots(int(np.ceil(n / cols)), cols,
+                                 figsize=(3.2 * cols, 2.6 * np.ceil(n / cols)),
+                                 squeeze=False)
+        for ax, (key, (vg, fit)) in zip(axes.ravel(), curves.items()):
+            ax.plot(vg["dist_km"], vg["gamma"], "o", ms=3, color="#3b6ea5")
+            if np.isfinite(fit["a_km"]):
+                h = np.linspace(0, vg["dist_km"].max(), 100)
+                ax.plot(h, fit["nugget"] + fit["psill"] * (1 - np.exp(-h / fit["a_km"])),
+                        color="#c0392b", lw=1)
+            ax.axvline(fit["range_km"], color="grey", ls=":", lw=1)
+            ax.axvline(block_km, color="black", ls="--", lw=1)
+            ax.set_title(f"{key[1]}" + (f" [{key[0]}]" if key[0] != "base" else ""), fontsize=8)
+            ax.set_xlabel("distance (km)", fontsize=7)
+            ax.tick_params(labelsize=7)
+        for ax in axes.ravel()[n:]:
+            ax.set_visible(False)
+        fig.suptitle(f"Residual semivariograms; dotted: practical range, "
+                     f"dashed: block side {block_km:.1f} km", fontsize=9)
+        fig.tight_layout()
+        fig.savefig(out_dir / "variograms.png", dpi=150)
+        plt.close(fig)
+    except Exception as exc:
+        print(f"[variogram] plot skipped ({exc})")
+    if verbose:
+        print(rng[["adjustment_set", "variable", "range_km", "method"]].to_string(index=False))
+        print(f"[variogram] block side {block_km:.1f} km ({note})", flush=True)
+    return block_km, note
+
+
+def write_manifest(a, out_dir, data, extra):
+    import hashlib
+    import platform
+    import subprocess
+    import datetime
+
     def _ver(mod):
         try:
             return __import__(mod).__version__
         except Exception:
             return None
-    def _sha256(path):
+
+    def _sha(path):
         h = hashlib.sha256()
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -189,218 +235,225 @@ def _write_manifest(args, out_dir, data=None):
                                 text=True, cwd=Path(__file__).parent).stdout.strip() or None
     except Exception:
         commit = None
-    manifest = {
-        "written_utc": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
-        "git_commit": commit,
-        "args": vars(args),
-        "input_sha256": _sha256(args.input) if Path(args.input).is_file() else None,
-        "n_rows": int(len(data.X)) if data is not None else None,
-        "n_unique_locations": (int(data.coords.round(6).drop_duplicates().shape[0])
-                               if data is not None and len(data.coords.columns) == 2 else None),
-        "n_seasons": (int(data.meta["season_year"].nunique())
-                      if data is not None and "season_year" in data.meta.columns else None),
-        "python": platform.python_version(),
-        "versions": {m: _ver(m) for m in
-                     ["numpy", "pandas", "sklearn", "econml", "dowhy", "catboost", "scipy"]},
-    }
-    with open(Path(out_dir) / "run_manifest.json", "w") as f:
-        json.dump(manifest, f, indent=2, default=str)
-    return manifest
+    m = {"written_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+         "git_commit": commit, "args": vars(a),
+         "input_sha256": _sha(a.input) if Path(a.input).is_file() else None,
+         "n_records": int(len(data.X)), "n_unique_cells": int(data.cell_id.nunique()),
+         "seasons": sorted(int(s) for s in data.meta["season_year"].unique()),
+         "adjustment_set": data.x_groups, "treatment_specific_covariates": data.extra_x,
+         "python": platform.python_version(),
+         "versions": {k: _ver(k) for k in ["numpy", "pandas", "sklearn", "scipy",
+                                           "econml", "catboost", "joblib"]},
+         **extra}
+    (out_dir / "run_manifest.json").write_text(json.dumps(m, indent=2, default=str))
 
 
-# ---------------------------------------------------------------------------
-# Pipeline stages
-# ---------------------------------------------------------------------------
+def results_markdown(out_dir, data, ate, summary, design, het=None):
+    lines = ["# Results summary", "",
+             f"Records {len(data.X):,}; unique cells {data.cell_id.nunique():,}; "
+             f"seasons {sorted(int(s) for s in data.meta['season_year'].unique())}; "
+             f"spec {data.spec}, adjustment set {data.x_spec}.",
+             f"Folds: {design.folds}, block {design.block_km:.1f} km, K={design.k}, "
+             f"partitions={len(design.split_sets)}.", "",
+             "Estimates are associations between satellite proxies under the "
+             "stated assumptions, not measured effects of management on yield.", "",
+             "| Treatment | Outcome | theta | 95% CI (block-clustered) | per SD of T | "
+             "std. effect | p (block) | p (wild) |", "|---|---|---|---|---|---|---|---|"]
+    for _, r in ate.iterrows():
+        lines.append(f"| {r['treatment']} | {r['outcome']} | {r['theta']:+.4g} | "
+                     f"[{r['ci_low']:+.4g}, {r['ci_high']:+.4g}] | {r['effect_per_sd']:+.4g} | "
+                     f"{r['std_effect_per_sd']:+.3f} | {r['p_block']:.3g} | "
+                     f"{r['p_wild_cluster']:.3g} |")
+    if summary is not None:
+        try:
+            tab = summary.round(4).to_markdown(index=False)
+        except ImportError:                       # tabulate not installed
+            tab = "```\n" + summary.round(4).to_string(index=False) + "\n```"
+        lines += ["", "## Diagnostics", "", tab]
+    if het is not None:
+        lines += ["", "## Heterogeneity calibration (BLP)", "",
+                  het.round(4).to_string(index=False)]
+    (out_dir / "RESULTS.md").write_text("\n".join(lines))
 
-def _banner(msg):
-    width = 70
-    print(f"\n{'=' * width}")
-    print(f"  {msg}")
-    print(f"{'=' * width}\n")
 
+def main(argv=None):
+    a = parse_args(argv)
+    t0 = time.time()
+    out = Path(a.output_dir)
+    (out / "cells").mkdir(parents=True, exist_ok=True)
+    print(f"[pipeline] ENFIELD v2 estimation  input={a.input}  output={out}", flush=True)
 
-def main():
-    args     = parse_args()
-    t_start  = time.time()
-    out_dir  = Path(args.output_dir)
-    maps_dir = out_dir / "maps"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    maps_dir.mkdir(parents=True, exist_ok=True)
+    # ---------------------------------------------------------------- 1
+    _banner("Stage 1/8: data, proxies and sample")
+    pspec = _proxy_spec(a)
+    data = load_parcel_data(a.input, spec=a.spec, x_spec=a.x_spec,
+                            season_year=a.season, proxy_spec=pspec,
+                            min_cropland=a.min_cropland, max_water=a.max_water,
+                            impute=a.impute, max_rows=a.max_rows,
+                            outcomes=a.outcomes)
+    data.flow.to_csv(out / "sample_flow.csv", index=False)
+    data.missingness.to_csv(out / "missingness.csv", index=False)
+    data.imputation.to_csv(out / "imputation.csv", index=False)
+    (out / "proxy_info.json").write_text(json.dumps(data.proxy_info, indent=2, default=str))
 
-    print(f"\n[pipeline] ENFIELD causal ML — DML stage")
-    print(f"  Input      : {args.input}")
-    print(f"  Output dir : {out_dir}")
-    print(f"  Learner    : {args.learner}")
-    print(f"  n_jobs     : {args.n_jobs}")
-    print(f"  n_placebo  : {args.n_placebo}")
-    print(f"  n_subsets  : {args.n_subsets}")
-    print(f"  Scale (m)  : {args.scale_m}")
-    print(f"  CATE       : {'no' if args.no_cate else 'yes'}")
-    print(f"  Refutation : {'no' if args.no_refute else 'yes'}")
+    # ---------------------------------------------------------------- 2
+    _banner("Stage 2/8: proxy provenance and checks")
+    P.proxy_windows_table(a.spec).to_csv(out / "proxy_windows.csv", index=False)
+    pv = proxy_validation(data, pspec)
+    pv.to_csv(out / "proxy_validation.csv", index=False)
+    treatment_correlations(data).to_csv(out / "treatment_correlations.csv")
+    outcome_treatment_correlations(data).to_csv(out / "diagnostics_circularity.csv", index=False)
+    if len(pv):
+        print(pv.to_string(index=False))
 
-    # ------------------------------------------------------------------ #
-    # Stage 1: Load data                                                   #
-    # ------------------------------------------------------------------ #
-    _banner("Stage 1/7: Loading and preprocessing parcel data")
-    data = load_parcel_data(
-        args.input,
-        season_year=args.season,
-        verbose=True,
-    )
-
-    import dml.estimator as _estimator
-    _estimator.SECOND_STAGE = args.second_stage
-    manifest = _write_manifest(args, out_dir, data)
-    print(f"[pipeline] Second stage : {args.second_stage}")
-    print(f"[pipeline] Rows {manifest['n_rows']:,} = "
-          f"{manifest['n_unique_locations']} unique locations x "
-          f"{manifest['n_seasons']} season(s); manifest: {out_dir / 'run_manifest.json'}")
-
-    # ------------------------------------------------------------------ #
-    # Stage 2: Raw treatment proxy maps                 #
-    # ------------------------------------------------------------------ #
-    if not args.no_maps and not args.no_raw_maps:
-        _banner("Stage 2/7: Raw treatment proxy maps (before DML)")
-        plot_raw_treatment_maps(
-            data,
-            output_dir   = maps_dir,
-            scale_m      = args.scale_m,
-            export_geotiff = not args.no_geotiff,
-            verbose      = True,
-        )
+    # ---------------------------------------------------------------- 3
+    _banner("Stage 3/8: spatial blocks")
+    if a.folds == "tiles":
+        block_km, note = 2.0, "tiles (v1 design); blocks used only for clustering"
+        if a.block_km != "auto":
+            block_km = float(a.block_km)
+    elif a.block_km == "auto":
+        block_km, note = pilot_block_size(data, a.k, a.n_jobs, out, seed=a.seed)
     else:
-        print("[pipeline] Skipping raw proxy maps.")
+        block_km, note = float(a.block_km), "user-specified"
+    design = build_design(data, block_km=block_km, k=a.k, n_reps=a.reps, seed=a.seed,
+                          buffer_blocks=a.buffer_blocks, folds=a.folds,
+                          grid_rows=a.grid_rows, grid_cols=a.grid_cols)
+    n_blocks = int(len(np.unique(design.block_id)))
+    print(f"[design] {design.folds}: block {block_km:.1f} km, {n_blocks} blocks, "
+          f"K={design.k}, partitions={len(design.split_sets)}, "
+          f"buffer={design.buffer_blocks} ({note})", flush=True)
 
-    if args.dry_run:
-        _banner("Dry run requested — stopping after data load + raw maps.")
-        sys.exit(0)
+    # ---------------------------------------------------------------- 4
+    _banner(f"Stage 4/8: nuisance models ({a.learner})")
+    cf = fit_main(data, design, learner=a.learner, n_jobs=a.n_jobs)
+    r2, r2_long = nuisance_summary(data, cf, len(design.split_sets))
+    r2.to_csv(out / "nuisance_r2.csv", index=False)
+    r2_long.to_csv(out / "nuisance_r2_by_partition.csv", index=False)
+    print(r2.round(3).to_string(index=False))
 
-    # ------------------------------------------------------------------ #
-    # Stage 3: Pre-estimation diagnostics                                  #
-    # ------------------------------------------------------------------ #
-    _banner("Stage 3/7: Pre-estimation diagnostics")
-    run_all_diagnostics(data, verbose=True)
+    # ---------------------------------------------------------------- 5
+    _banner("Stage 5/8: average associations")
+    ate, per_rep = effects_table(data, cf, design, wcb_draws=a.wcb_draws)
+    ate.to_csv(out / "ate_results.csv", index=False)
+    per_rep.to_csv(out / "ate_by_partition.csv", index=False)
 
-    # ------------------------------------------------------------------ #
-    # Stage 4: Nuisance model fitting                                      #
-    # ------------------------------------------------------------------ #
-    _banner(f"Stage 4/7: Nuisance model fitting ({args.learner})")
-    residuals = fit_nuisance_models(
-        data,
-        learner = args.learner,
-        n_rows  = args.grid_rows,
-        n_cols  = args.grid_cols,
-        n_jobs  = args.n_jobs,
-        verbose = True,
-    )
+    # ---------------------------------------------------------------- 6
+    summary = None
+    if not a.no_refute:
+        _banner("Stage 6/8: diagnostics")
+        R.CRITERIA.to_csv(out / "robustness_criteria.csv", index=False)
+        split = R.split_stability(ate)
+        split.to_csv(out / "robustness_split_stability.csv", index=False)
+        print(f"[checks] permutation placebo, {a.n_perm} draws per pair...", flush=True)
+        perm = R.permutation_placebo(data, cf, ate, B=a.n_perm, seed=a.seed)
+        perm.to_csv(out / "robustness_permutation.csv", index=False)
 
-    # ------------------------------------------------------------------ #
-    # Stage 5: R2 diagnostics + learner_metrics.csv    #
-    # ------------------------------------------------------------------ #
-    _banner("Stage 5/7: Nuisance R2 diagnostics + learner comparison")
-    nuisance_r2(
-        data,
-        residuals,
-        output_dir = out_dir,   # writes r2_summary.csv + learner_metrics.csv
-        verbose    = True,
-    )
+        print(f"[checks] reference fit with {a.refute_learner}...", flush=True)
+        X_sets, targets = main_targets(data)
+        cf_ref = crossfit(X_sets, targets, [design.split_sets[0]],
+                          learner=a.refute_learner, n_jobs=a.n_jobs, label="reference")
+        rp = R.refit_placebo(data, design, cf_ref, a.refute_learner, n=a.n_placebo_refit,
+                             seed=a.seed, n_jobs=a.n_jobs)
+        if rp is not None:
+            rp.to_csv(out / "robustness_placebo_refit.csv", index=False)
+        lead = None
+        if not a.no_lead and data.meta["season_year"].nunique() > 1:
+            lead = R.lead_placebo(data, design, a.refute_learner, ate, n_jobs=a.n_jobs)
+            if lead is not None:
+                lead.to_csv(out / "robustness_lead_placebo.csv", index=False)
+        subs = R.block_subsampling(data, design, a.refute_learner, n=a.n_subsets,
+                                   seed=a.seed, n_jobs=a.n_jobs, cf_ref=cf_ref)
+        if subs is not None:
+            subs.to_csv(out / "robustness_block_subsampling.csv", index=False)
+        rv = None
+        if not a.no_ovb:
+            rv, bench = R.ovb_sensitivity(data, design, cf, cf_ref, ate,
+                                          a.refute_learner, n_jobs=a.n_jobs)
+            rv.to_csv(out / "sensitivity_robustness_values.csv", index=False)
+            if bench is not None:
+                bench.to_csv(out / "sensitivity_benchmarks.csv", index=False)
+        if a.random_covariate:
+            R.random_covariate(data, design, a.refute_learner, ate,
+                               n_jobs=a.n_jobs).to_csv(out / "robustness_random_covariate.csv",
+                                                       index=False)
+        summary = R.summary_table(ate, split, perm, lead, subs, rv)
+        summary.to_csv(out / "robustness_summary.csv", index=False)
+        print(summary.round(4).to_string(index=False))
 
-    # ------------------------------------------------------------------ #
-    # Stage 6: DML estimation (ATE + CATE)                                 #
-    # ------------------------------------------------------------------ #
-    _banner("Stage 6/7: DML estimation (ATE and CATE)")
-    effects = fit_all_effects(
-        data,
-        residuals,
-        estimate_cate = not args.no_cate,
-        verbose       = True,
-    )
+    # ---------------------------------------------------------------- 7
+    het_df = None
+    cate_results = []
+    if not a.no_cate:
+        _banner("Stage 7/8: conditional estimates (forest) and calibration")
+        Xh = data.X
+        if a.cate_coords:
+            Xh = pd.concat([data.X, data.coords], axis=1)
+        tests, gates_all, cs_rows = [], [], []
+        from dml.estimator import residual_pair, set_for
+        from dml.data import x_columns_for
+        for t in data.T.columns:
+            cols = x_columns_for(data, t) + (list(data.coords.columns) if a.cate_coords else [])
+            Xt = Xh[cols].values
+            for o in data.Y.columns:
+                u, v = residual_pair(cf, 0, data, t, o)
+                print(f"[cate] {t} -> {o}", flush=True)
+                res = H.fit_cate(t, o, u, v, Xt, data.X.index,
+                                 n_estimators=a.cate_trees, seed=a.seed, n_jobs=a.n_jobs)
+                cate_results.append(res)
+                row, cells = H.cell_summary(res, data.cell_id.values,
+                                            data.meta["season_year"].values)
+                row["theta_dml"] = float(ate.set_index(["treatment", "outcome"])
+                                         .loc[(t, o), "theta"])
+                cs_rows.append(row)
+                cells.to_csv(out / "cells" / f"cate_cells_{t}__{o}.csv", index=False)
+                if not a.no_calibration:
+                    tau = H.crossfit_cate(u, v, Xt, design.split_sets[0],
+                                          n_estimators=a.cate_cal_trees, seed=a.seed,
+                                          n_jobs=a.n_jobs)
+                    blp, gates = H.calibration_tests(u, v, tau, design.block_id)
+                    tests.append({"treatment": t, "outcome": o, **blp})
+                    gates.insert(0, "outcome", o)
+                    gates.insert(0, "treatment", t)
+                    gates_all.append(gates)
+        pd.DataFrame(cs_rows).to_csv(out / "cate_summary.csv", index=False)
+        if tests:
+            het_df = pd.DataFrame(tests)
+            het_df.to_csv(out / "heterogeneity_tests.csv", index=False)
+            pd.concat(gates_all).to_csv(out / "gates.csv", index=False)
+            print(het_df[["treatment", "outcome", "beta_differential", "beta_se",
+                          "beta_p_one_sided"]].round(4).to_string(index=False))
 
-    # Save ATE table
-    ate_path = out_dir / "ate_results.csv"
-    effects.ate_table.to_csv(ate_path, index=False)
-    print(f"[pipeline] ATE results saved: {ate_path}")
-    print(effects.ate_table.to_string(index=False))
+        if not a.no_maps:
+            try:
+                from dml.maps import produce_all_maps
+                compat = ate.rename(columns={"theta": "ATE", "se_block": "SE",
+                                             "ci_low": "CI_low", "ci_high": "CI_high",
+                                             "p_block": "p_value"})
+                compat["significant"] = compat["p_value"] < 0.05
+                produce_all_maps(SimpleNamespace(ate_table=compat, cate_results=cate_results),
+                                 data, output_dir=out / "maps", scale_m=a.scale_m,
+                                 export_geotiff=not a.no_geotiff, export_raw_proxies=True,
+                                 publication_maps=True, country=a.country)
+            except ImportError as exc:
+                print(f"[maps] skipped: {exc}")
 
-    # ------------------------------------------------------------------ #
-    # Stage 7a: Refutation tests                                           #
-    # ------------------------------------------------------------------ #
-    if not args.no_refute:
-        _banner("Stage 7a/7: Refutation tests")
-        refutation_results = run_all_refutations(
-            data,
-            residuals,
-            effects,
-            n_placebo = args.n_placebo,
-            n_subsets = args.n_subsets,
-            learner   = args.learner,
-            refute_learner = args.refute_learner,
-            n_rows    = args.grid_rows,
-            n_cols    = args.grid_cols,
-            n_jobs    = args.n_jobs,
-            verbose   = True,
-        )
-        for stem, attr in [
-            ("refutation_placebo.csv",            "placebo_df"),
-            ("refutation_random_confounder.csv",   "random_df"),
-            ("refutation_subset_stability.csv",    "subset_df"),
-            ("refutation_evalues.csv",             "evalue_df"),
-        ]:
-            df = getattr(refutation_results, attr, None)
-            if df is not None:
-                df.to_csv(out_dir / stem, index=False)
-        print(f"[pipeline] Refutation CSVs saved to: {out_dir}")
-    else:
-        print("[pipeline] Refutation tests skipped.")
-
-    # ------------------------------------------------------------------ #
-    # Circularity report (treatment vs outcome shared optical basis)       #
-    # ------------------------------------------------------------------ #
-    try:
-        circ_df = check_circularity(data, verbose=True)
-        circ_df.to_csv(out_dir / "diagnostics_circularity.csv", index=False)
-        print(f"[pipeline] Circularity CSV saved to: {out_dir}")
-    except Exception as exc:
-        print(f"[pipeline] Circularity check skipped ({exc}).")
-
-    # ------------------------------------------------------------------ #
-    # Stage 7b: Maps                                                       #
-    # ------------------------------------------------------------------ #
-    if not args.no_maps:
-        _banner("Stage 7b/7: Map production")
-        produce_all_maps(
-            effects,
-            data,
-            output_dir      = maps_dir,
-            scale_m         = args.scale_m,
-            export_geotiff  = not args.no_geotiff,
-            export_raw_proxies = False,   # already done in Stage 2
-            publication_maps = True,
-            country         = args.country,
-            verbose         = True,
-        )
-    else:
-        print("[pipeline] Map production skipped.")
-
-    # ------------------------------------------------------------------ #
-    # Summary                                                              #
-    # ------------------------------------------------------------------ #
-    elapsed = time.time() - t_start
-    _banner(f"Pipeline complete in {elapsed:.1f} s")
-
-    print(f"  Output directory : {out_dir.resolve()}")
-    print(f"\n  Key output files:")
-    for f in sorted(out_dir.glob("*.csv")):
-        print(f"    {f.name}")
-    for f in sorted(maps_dir.glob("*.png")):
-        print(f"    maps/{f.name}")
-
+    # ---------------------------------------------------------------- 8
+    _banner("Stage 8/8: run record")
+    settings = {"main": learner_settings(a.learner),
+                "refute": learner_settings(a.refute_learner),
+                "final_stage": "partially linear, residual-on-residual (DML2), "
+                               "median over partitions",
+                "cate_forest": {"n_estimators": a.cate_trees, "min_samples_leaf": 10,
+                                "honest": True, "coords": a.cate_coords,
+                                "calibration_trees": a.cate_cal_trees}}
+    (out / "learner_settings.json").write_text(json.dumps(settings, indent=2, default=str))
+    write_manifest(a, out, data, {"block_km": design.block_km, "n_blocks": n_blocks,
+                                  "proxy_spec": pspec.as_dict() if a.spec == "v2" else "legacy"})
+    results_markdown(out, data, ate, summary, design, het_df)
+    print(f"[pipeline] done in {(time.time() - t0) / 60:.1f} min -> {out.resolve()}")
     return 0
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     sys.exit(main())

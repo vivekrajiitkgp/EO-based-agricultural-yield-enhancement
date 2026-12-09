@@ -10,11 +10,11 @@ These proxies serve as the response variable Y in the DML causal model:
 
 Three complementary proxies are computed per pixel per growing season:
 
-    peak_evi        — maximum EVI during peak growing window (Feb–May)
+    peak_evi: maximum EVI during peak growing window (Feb to May)
                       direct proxy for above-ground biomass at peak
-    season_ndvi_int — time-integrated NDVI over the full growing season
+    season_ndvi_int: time-integrated NDVI over the full growing season
                       approximates cumulative photosynthetic activity (GPP proxy)
-    greenup_rate    — rate of NDVI increase from sowing to peak
+    greenup_rate: rate of NDVI increase from sowing to peak
                       captures early-season vigor, sensitive to sowing date
                       and fertilisation
 
@@ -26,7 +26,7 @@ Relationship to MODIS NPP
 --------------------------
 The CVPRW study cited in the proposal used MODIS NPP (MOD17A3) as the
 outcome. We use Sentinel-2 derived proxies for two reasons:
-    1. 10m field-scale resolution vs 500m MODIS — essential for Cyprus
+    1. 10m field-scale resolution vs 500m MODIS: essential for Cyprus
        where field sizes are small (median ~1 ha)
     2. Direct phenological interpretability via the harmonics model
 
@@ -68,7 +68,7 @@ def _safe_max(collection, band, fill=0.0):
 # ---------------------------------------------------------------------------
 
 # Peak growing window for winter cereals and most field crops in Cyprus
-# (adjusted from season start year + 1: sown Oct–Nov, peak Feb–May)
+# (adjusted from season start year + 1: sown Oct to Nov, peak Feb to May)
 PEAK_MONTH_START = 2   # February
 PEAK_MONTH_END   = 5   # May
 
@@ -83,10 +83,10 @@ NDVI_MIN_THRESHOLD = 0.1
 
 def _peak_evi(s2, season):
     """
-    Maximum EVI during the peak growing window (Feb–May).
+    Maximum EVI during the peak growing window (Feb to May).
 
     EVI is preferred over NDVI for peak biomass because it is less
-    saturated at high canopy densities — important for irrigated
+    saturated at high canopy densities: important for irrigated
     cereals and citrus in lowland Cyprus.
 
     Parameters
@@ -117,7 +117,7 @@ def _season_ndvi_integral(s2, season):
     Time-integrated NDVI over the full growing season.
 
     Computed as the mean of all cloud-free NDVI observations multiplied
-    by the season length in days — a discrete approximation of the
+    by the season length in days: a discrete approximation of the
     area under the NDVI curve (sometimes called TINDVI or season
     greenness integral).
 
@@ -167,7 +167,7 @@ def _greenup_rate(coef_img, band="NDVI"):
     where amplitude_annual = sqrt(cos1² + sin1²)
 
     High amplitude relative to baseline (c0) indicates a fast, strong
-    green-up — associated with well-timed sowing and nutrient availability.
+    green-up: associated with well-timed sowing and nutrient availability.
 
     Parameters
     ----------
@@ -247,7 +247,7 @@ def build_outcome_stack(s2, coef_img, season_year, aoi=None, include_modis=False
     s2 : ee.ImageCollection
         Output of ingest.sentinel2.build_s2_collection().
     coef_img : ee.Image
-        Output of harmonics.fit_harmonics() — used for greenup rate.
+        Output of harmonics.fit_harmonics(): used for greenup rate.
     season_year : int
         Target year key from config.SEASONS (e.g. 2021).
     aoi : ee.Geometry, optional
@@ -261,7 +261,7 @@ def build_outcome_stack(s2, coef_img, season_year, aoi=None, include_modis=False
         Three-band (or four-band) outcome image:
         peak_evi, ndvi_integral, greenup_rate [, modis_npp].
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     season = SEASONS[season_year]
 
     peak_evi   = _peak_evi(s2, season)

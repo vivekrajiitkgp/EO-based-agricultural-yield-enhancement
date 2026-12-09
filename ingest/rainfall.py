@@ -4,18 +4,18 @@ ingest/rainfall.py
 Rainfall ingestion for the Cyprus Agricultural Causal ML Pipeline.
 
 Merges two complementary sources:
-    CHIRPS v2.0  — daily precipitation, 0.05° (~5 km), 1981–present
+    CHIRPS v2.0: daily precipitation, 0.05° (~5 km), 1981 to present
                    high spatial detail, good for field-scale analysis
-    ERA5         — hourly reanalysis, ~31 km, global
+    ERA5: hourly reanalysis, ~31 km, global
                    provides temperature and PET alongside precipitation,
                    useful for water-balance covariates in the DML stack
 
 Output bands per image:
-    precip_chirps   — CHIRPS daily precipitation (mm/day)
-    precip_era5     — ERA5 total precipitation (mm/day, converted from m)
-    temp_max        — ERA5 daily maximum 2m temperature (°C)
-    temp_min        — ERA5 daily minimum 2m temperature (°C)
-    pet             — Hargreaves potential evapotranspiration (mm/day)
+    precip_chirps: CHIRPS daily precipitation (mm/day)
+    precip_era5: ERA5 total precipitation (mm/day, converted from m)
+    temp_max: ERA5 daily maximum 2m temperature (°C)
+    temp_min: ERA5 daily minimum 2m temperature (°C)
+    pet: Hargreaves potential evapotranspiration (mm/day)
                       derived from ERA5 temperature + extraterrestrial radiation
 
 All bands feed into the harmonics model alongside the S1/S2 indices.
@@ -113,7 +113,7 @@ def _build_era5_daily(aoi, start, end):
 def _add_pet(img):
     """
     Estimate daily potential evapotranspiration (PET) using the
-    Hargreaves-Samani equation — requires only Tmax, Tmin, and Ra.
+    Hargreaves-Samani equation: requires only Tmax, Tmin, and Ra.
 
     PET = 0.0023 × Ra × (Tmean + 17.8) × (Tmax - Tmin)^0.5
 
@@ -129,9 +129,9 @@ def _add_pet(img):
     t_mean = t_max.add(t_min).divide(2)
     t_range = t_max.subtract(t_min)
 
-    # Day of year (1–365) → extraterrestrial radiation approximation
+    # Day of year (1-365) → extraterrestrial radiation approximation
     doy = img.date().getRelative("day", "year").add(1)
-    # Ra ≈ 12 × (1 + 0.033 × cos(2π/365 × doy)) — simplified Allen et al. 1998
+    # Ra ≈ 12 × (1 + 0.033 × cos(2π/365 × doy)): simplified Allen et al. 1998
     ra = (ee.Image.constant(doy)
             .multiply(2 * 3.14159265 / 365)
             .cos()
@@ -207,7 +207,7 @@ def build_rainfall_collection(
         Daily images with bands: precip_chirps, precip_era5,
         temp_max, temp_min [+ pet].
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     start = start or START_DATE
     end   = end   or END_DATE
 

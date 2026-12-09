@@ -6,7 +6,7 @@ Central configuration for the EO-Based Agricultural Causal ML Pipeline.
 This pipeline is designed as a generalised, transferable framework
 in line with the ENFIELD proposal's objective of reusability across
 EU Member States and regions. AOI and spatial resolution are not
-hardcoded — they are runtime parameters supplied interactively by
+hardcoded: they are runtime parameters supplied interactively by
 the user at pipeline startup (see run_pipeline.py).
 
 This file contains only static constants that do not change between
@@ -28,7 +28,7 @@ import ee
 
 
 # ---------------------------------------------------------------------------
-# RuntimeConfig — populated interactively at pipeline startup
+# RuntimeConfig: populated interactively at pipeline startup
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -40,11 +40,11 @@ class RuntimeConfig:
     Attributes
     ----------
     aoi : ee.Geometry
-        Area of interest — any GEE-compatible geometry.
+        Area of interest: any GEE-compatible geometry.
     aoi_name : str
         Human-readable name for the AOI (used in export file names).
     scale_m : int
-        Grid resolution in metres (10–1000).
+        Grid resolution in metres (10-1000).
     gee_project : str
         GEE project ID for ee.Initialize().
     start_date : str
@@ -69,16 +69,32 @@ class RuntimeConfig:
     export_drive    : bool = True
     export_csv      : bool = False
     dry_run         : bool = False
+    spec            : str  = "v2"
+    crs             : str  = None    # None -> legacy EPSG constant
 
 
 # ---------------------------------------------------------------------------
-# Time window — default 2020–2023 growing seasons
+# Time window: default 2020-2023 growing seasons
 # ---------------------------------------------------------------------------
-# Mediterranean water year: Oct–Jun (winter cereals, irrigated vegetables)
+# Mediterranean water year: Oct to Jun (winter cereals, irrigated vegetables)
 # Users can override start_date / end_date via the runtime prompt.
 
-START_DATE = "2020-01-01"
+# Ingestion range. Pipeline v2 needs data from mid-2019, because the
+# adjustment-set harmonics of season Y are fitted on the 12 months that end
+# before the pre-season summer (1 Jul Y-1 to 30 Jun Y) and the rotation
+# proxy compares each season with the one before it.
+START_DATE = "2019-07-01"
 END_DATE   = "2023-12-31"
+
+# Range of the original (v1) full-period harmonics. Kept so that the
+# submitted specification can be reproduced exactly: pipeline v1 fitted
+# one harmonic model per cell over this range, with t = 0 at its start.
+LEGACY_HARMONIC_START = "2020-01-01"
+LEGACY_HARMONIC_END   = "2023-12-31"
+
+# Export layout. "v2" (default) exports building blocks and builds the
+# proxies in Python; "legacy" reproduces the 61-band v1 stack.
+PIPELINE_SPEC_DEFAULT = "v2"
 
 SEASONS = {
     2020: {"start": "2020-10-01", "end": "2021-06-30"},
@@ -88,13 +104,33 @@ SEASONS = {
 
 YEARS = list(SEASONS.keys())
 
+# Crop calendar windows used by pipeline v2 (see bands.py for the design)
+from bands import CALENDAR  # noqa: E402
+
+
+def window_dates(season_year, name):
+    """
+    Return (start, end) as 'YYYY-MM-DD' strings for calendar window `name`
+    of the season that starts in autumn of `season_year`. End is exclusive.
+    """
+    (y0, m0, d0), (y1, m1, d1) = CALENDAR[name]
+    return (f"{season_year + y0:04d}-{m0:02d}-{d0:02d}",
+            f"{season_year + y1:04d}-{m1:02d}-{d1:02d}")
+
+
+def utm_epsg(lon, lat):
+    """EPSG code of the UTM zone containing (lon, lat), e.g. 'EPSG:32636'."""
+    zone = int((lon + 180.0) // 6.0) + 1
+    zone = min(max(zone, 1), 60)
+    return f"EPSG:{32600 + zone if lat >= 0 else 32700 + zone}"
+
 
 # ---------------------------------------------------------------------------
-# Projection — UTM Zone 36N (covers Cyprus and eastern Mediterranean)
+# Projection: UTM Zone 36N (covers Cyprus and eastern Mediterranean)
 # ---------------------------------------------------------------------------
 # For AOIs outside Cyprus, the user should update EPSG in the prompt.
-EPSG = "EPSG:32636"
-CRS  = "EPSG:4326"   # WGS84 geographic — GEE native operations
+EPSG = "EPSG:32636"   # legacy default; v2 derives the UTM zone from the AOI (utm_epsg)
+CRS  = "EPSG:4326"   # WGS84 geographic: GEE native operations
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +166,7 @@ OMEGA = 1.0   # cycles per year
 # Grid aggregation statistics
 # ---------------------------------------------------------------------------
 # Applied per grid cell when aggregating 10m pixels to the chosen resolution.
-# All reducers run in GEE server-side — no local memory impact.
+# All reducers run in GEE server-side: no local memory impact.
 
 GRID_REDUCERS = ["mean", "median", "stdDev", "min", "max"]
 
@@ -140,7 +176,13 @@ GRID_REDUCERS = ["mean", "median", "stdDev", "min", "max"]
 # ---------------------------------------------------------------------------
 
 S2_CLOUD_PROB_THRESH = 35   # % cloud probability threshold
-S2_NODATA_THRESH     = 0.1  # max fraction of masked pixels per image
+S2_NODATA_THRESH     = 0.1  # max fraction of masked pixels per image (v1/legacy)
+# Pipeline v2: clouds are removed pixel by pixel (cloud probability and SCL),
+# so the whole-image filter only needs to drop near-empty scenes. With 0.1
+# whole winter months (Dec 2020, Jan 2022, Mar 2022, Mar 2023) had no image
+# left over Paphos. Override with AGRI_S2_NODATA_THRESH.
+import os as _os
+S2_NODATA_THRESH_V2  = float(_os.environ.get("AGRI_S2_NODATA_THRESH", "0.6"))
 
 
 # ---------------------------------------------------------------------------
@@ -159,18 +201,25 @@ EXPORT = {
 # ---------------------------------------------------------------------------
 # ESA World Cereal mask
 # ---------------------------------------------------------------------------
-# ESA World Cereals 10m v100 — binary cropland mask
+# ESA World Cereals 10m v100: binary cropland mask
 # Applied to S2 collection when use_cereal_mask=True
 # Restricts analysis to cereal crop pixels, excluding urban, forest, sea
 
 ESA_CEREAL_ASSET   = "ESA/WorldCereal/2021/MODELS/v100"
 ESA_CEREAL_PRODUCT = "wintercereals"   # or "temporarycrops"
 
+# Land-cover products used by pipeline v2 (exported as per-cell fractions;
+# the analysis sample is restricted in Python, see dml/sample.py)
+ESA_WORLDCOVER_ASSET = "ESA/WorldCover/v100"           # 2020, 10 m
+JRC_GSW_ASSET        = "JRC/GSW1_4/GlobalSurfaceWater"
+ERA5_LAND_DAILY      = "ECMWF/ERA5_LAND/DAILY_AGGR"
+CHIRPS_DAILY         = "UCSB-CHG/CHIRPS/DAILY"
+
 
 # ---------------------------------------------------------------------------
 # Known AOI presets (shown as examples in the runtime prompt)
 # ---------------------------------------------------------------------------
-# These are illustrative — the pipeline accepts any GEE-compatible geometry.
+# These are illustrative: the pipeline accepts any GEE-compatible geometry.
 # They demonstrate the ENFIELD transferability objective: the same pipeline
 # runs over Cyprus study sites, other Mediterranean regions, or any EU
 # Member State with Copernicus coverage.
@@ -185,23 +234,23 @@ AOI_PRESETS = {
         ),
     },
     "paphos": {
-        "description" : "Paphos district — Acheleia, Timi, Mandria (cereal/citrus)",
+        "description" : "Paphos district: Acheleia, Timi, Mandria (cereal/citrus)",
         "geometry"    : lambda: ee.Geometry.Rectangle([32.35, 34.68, 32.65, 34.85]),
     },
     "nicosia_peristerona": {
-        "description" : "Nicosia district — Peristerona valley (mixed cereals)",
+        "description" : "Nicosia district: Peristerona valley (mixed cereals)",
         "geometry"    : lambda: ee.Geometry.Rectangle([33.05, 35.05, 33.25, 35.20]),
     },
     "larnaca_plains": {
-        "description" : "Larnaca district — Dromolaxia, Kofinou (irrigated potatoes/vegetables)",
+        "description" : "Larnaca district: Dromolaxia, Kofinou (irrigated potatoes/vegetables)",
         "geometry"    : lambda: ee.Geometry.Rectangle([33.50, 34.82, 33.85, 35.00]),
     },
     "famagusta_kokkinohoria": {
-        "description" : "Kokkinohoria (red villages) east of Famagusta — potato/watermelon/cereal rotation",
+        "description" : "Kokkinohoria (red villages) east of Famagusta: potato/watermelon/cereal rotation",
         "geometry"    : lambda: ee.Geometry.Rectangle([33.90, 34.95, 34.15, 35.10]),
     },
     "limassol_troodos": {
-        "description" : "Troodos foothills / Limassol wine zone — low irrigation, high rotation variability",
+        "description" : "Troodos foothills / Limassol wine zone: low irrigation, high rotation variability",
         "geometry"    : lambda: ee.Geometry.Rectangle([32.85, 34.70, 33.20, 34.95]),
     },
     # ------------------------------------------------------------------ #
@@ -243,7 +292,7 @@ AOI_PRESETS = {
         "geometry"    : lambda: ee.Geometry.Rectangle([32.30, 37.75, 33.10, 38.35]),
     },
     "custom_bbox": {
-        "description" : "Custom bounding box — enter coordinates manually",
+        "description" : "Custom bounding box: enter coordinates manually",
         "geometry"    : None,   # filled interactively
     },
     "custom_gaul": {

@@ -20,10 +20,10 @@ VV, VH, VV_VH_ratio) plus rainfall (precip_chirps), producing
 
 These coefficients are the primary confounder representation fed into
 the DML nuisance models. They encode:
-    c0  — baseline signal level
-    c1  — multi-year trend (greening, degradation, irrigation expansion)
-    c2/c3 — annual phenology amplitude and phase
-    c4/c5 — sub-seasonal (bimodal crop) amplitude and phase
+    c0: baseline signal level
+    c1: multi-year trend (greening, degradation, irrigation expansion)
+    c2/c3: annual phenology amplitude and phase
+    c4/c5: sub-seasonal (bimodal crop) amplitude and phase
 
 The module is intentionally band-agnostic: pass any ImageCollection
 with a consistent set of bands and it returns the coefficient image.
@@ -45,23 +45,34 @@ Usage:
 
 import ee
 import math
-from config import START_DATE, END_DATE, HARMONICS_INPUTS, OMEGA
+from config import (HARMONICS_INPUTS, OMEGA,
+                    LEGACY_HARMONIC_START, LEGACY_HARMONIC_END)
 
 
 # ---------------------------------------------------------------------------
 # Time variable
 # ---------------------------------------------------------------------------
 
+def _time_band_adder(t0):
+    """
+    Return a mapper that adds a fractional-year time band 't' to each image,
+    with t = 0 at `t0` and increasing by 1 per year. The origin matters for
+    c0 (level at t0) and for the phase of the harmonic terms, so it is
+    passed explicitly: the legacy full-period fit uses 2020-01-01 (as in
+    pipeline v1) and the pre-season fits use the start of their window, so
+    that the phase origin is 1 October in every season.
+    """
+    t0 = ee.Date(t0)
+
+    def _add(img):
+        t = img.date().difference(t0, "year").float()
+        return img.addBands(ee.Image.constant(t).rename("t").float())
+    return _add
+
+
 def _add_time_band(img):
-    """
-    Add a fractional-year time band 't' to each image.
-    t = 0 at START_DATE, increases by 1 per year.
-    This keeps coefficient magnitudes interpretable and numerically stable.
-    """
-    t = (img.date()
-           .difference(ee.Date(START_DATE), "year")
-           .float())
-    return img.addBands(ee.Image.constant(t).rename("t").float())
+    """Backward-compatible mapper: t = 0 at the legacy origin (2020-01-01)."""
+    return _time_band_adder(LEGACY_HARMONIC_START)(img)
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +111,7 @@ PREDICTOR_BANDS = ["constant", "t", "cos_1", "sin_1", "cos_2", "sin_2"]
 N_PREDICTORS    = len(PREDICTOR_BANDS)   # 6
 
 
-def _fit_one_band(collection, band):
+def _fit_one_band(collection, band, prefix=""):
     """
     Fit the harmonic model for a single response band.
     Returns a zero-coefficient image if the collection is empty,
@@ -108,9 +119,9 @@ def _fit_one_band(collection, band):
     sparse satellite coverage (e.g. cloud-affected mountain areas).
     """
     out_names = [
-        f"{band}_c0", f"{band}_c1",
-        f"{band}_cos1", f"{band}_sin1",
-        f"{band}_cos2", f"{band}_sin2",
+        f"{prefix}{band}_c0", f"{prefix}{band}_c1",
+        f"{prefix}{band}_cos1", f"{prefix}{band}_sin1",
+        f"{prefix}{band}_cos2", f"{prefix}{band}_sin2",
     ]
     zero_img = ee.Image.constant([0, 0, 0, 0, 0, 0]).rename(out_names).toFloat()
 
@@ -135,7 +146,7 @@ def _fit_one_band(collection, band):
 # Main entry point
 # ---------------------------------------------------------------------------
 
-def fit_harmonics(collection, bands=None, aoi=None):
+def fit_harmonics(collection, bands=None, aoi=None, t0=None, prefix=""):
     """
     Fit harmonic regression for all specified bands and return a
     single stacked coefficient image.
@@ -149,6 +160,11 @@ def fit_harmonics(collection, bands=None, aoi=None):
         Bands to fit. Defaults to config.HARMONICS_INPUTS.
     aoi : ee.Geometry, optional
         Used only for clipping the output. Defaults to config.AOI.
+    t0 : str, optional
+        Time origin 'YYYY-MM-DD' (t = 0). Defaults to the legacy origin
+        2020-01-01, which reproduces pipeline v1.
+    prefix : str
+        Prefix for the output band names, e.g. 'pre_' or 'fp_'.
 
     Returns
     -------
@@ -158,15 +174,15 @@ def fit_harmonics(collection, bands=None, aoi=None):
         Band naming: {band}_{coef} e.g. 'NDVI_c0', 'NDVI_cos1', ...
     """
     bands = bands or HARMONICS_INPUTS
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
 
     # Add time and predictor bands to every image in the collection
     prepared = (collection
-                .map(_add_time_band)
+                .map(_time_band_adder(t0 or LEGACY_HARMONIC_START))
                 .map(_add_harmonic_bands))
 
     # Fit per band and collect coefficient images
-    coef_bands = [_fit_one_band(prepared, b) for b in bands]
+    coef_bands = [_fit_one_band(prepared, b, prefix) for b in bands]
 
     # Stack all coefficient images into one multi-band image
     coef_stack = ee.Image.cat(coef_bands).clip(aoi)
@@ -174,14 +190,32 @@ def fit_harmonics(collection, bands=None, aoi=None):
     return coef_stack
 
 
+def fit_harmonics_window(collection, bands, aoi, start, end, prefix):
+    """
+    Fit the harmonic model on observations in [start, end) only, with the
+    time origin at `start`. Used for the season-specific, strictly
+    pre-season adjustment set of pipeline v2 (prefix 'pre_') and for the
+    legacy full-period fit (prefix 'fp_', start 2020-01-01).
+    """
+    return fit_harmonics(collection.filterDate(start, end), bands=bands,
+                         aoi=aoi, t0=start, prefix=prefix)
+
+
+def fit_legacy_harmonics(collection, bands, aoi, prefix=""):
+    """Full-period fit exactly as in pipeline v1 (2020-01-01 to 2023-12-31)."""
+    return fit_harmonics_window(collection, bands, aoi,
+                                LEGACY_HARMONIC_START, LEGACY_HARMONIC_END,
+                                prefix)
+
+
 # ---------------------------------------------------------------------------
-# Amplitude and phase helpers (optional — for interpretation)
+# Amplitude and phase helpers (optional: for interpretation)
 # ---------------------------------------------------------------------------
 
 def add_amplitude_phase(coef_img, band, cycle="annual"):
     """
     Derive amplitude and phase from sine/cosine pairs for a given band.
-    Useful for visual QA — amplitude maps show phenological intensity,
+    Useful for visual QA: amplitude maps show phenological intensity,
     phase maps show the timing of the peak.
 
     Parameters
@@ -231,7 +265,7 @@ if __name__ == "__main__":
     band_names = coef.bandNames().getInfo()
     print(f"Coefficient bands : {band_names}")
 
-    # Sample coefficients at a single point (Nicosia plain — arable land)
+    # Sample coefficients at a single point (Nicosia plain: arable land)
     test_point = ee.Geometry.Point([33.36, 35.16])
     sample = coef.sample(
         region=test_point,

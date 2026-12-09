@@ -7,7 +7,7 @@ Produces a preprocessed ImageCollection of VV and VH backscatter (dB)
 with the following steps applied per image:
     1. Instrument mode / polarisation filter (IW, VV+VH)
     2. Orbit direction filter (DESCENDING preferred for consistency)
-    3. Speckle filtering (boxcar mean — simple, GEE-native)
+    3. Speckle filtering (boxcar mean: simple, GEE-native)
     4. Angle-based border noise removal
     5. VV/VH ratio band (cross-polarisation ratio, sensitive to crop structure)
 
@@ -31,7 +31,7 @@ from config import START_DATE, END_DATE
 # ---------------------------------------------------------------------------
 
 # GRD images with incidence angles outside this range have unreliable
-# backscatter near the image edges — mask them out
+# backscatter near the image edges: mask them out
 ANGLE_MIN = 30.0   # degrees
 ANGLE_MAX = 45.0   # degrees
 
@@ -85,7 +85,7 @@ def _apply_speckle_filter(img):
 def _add_vv_vh_ratio(img):
     """
     Add VV/VH cross-polarisation ratio band (in dB: VV - VH).
-    Sensitive to crop canopy structure and biomass — complements
+    Sensitive to crop canopy structure and biomass: complements
     the individual backscatter channels in the harmonics model.
     """
     ratio = img.select("VV").subtract(img.select("VH")).rename("VV_VH_ratio")
@@ -125,7 +125,7 @@ def build_s1_collection(
     ee.ImageCollection
         Images with bands: VV (dB), VH (dB), VV_VH_ratio (dB), angle.
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     start = start or START_DATE
     end   = end   or END_DATE
 

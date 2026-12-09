@@ -4,13 +4,13 @@ dml/maps.py
 Produce and export spatial effect maps for the DML causal inference pipeline.
 
 Three output types per treatment-outcome pair:
-    cate_{treatment}__{outcome}.png   — CATE + uncertainty (two-panel)
-    uplift_{treatment}__{outcome}.png — three-colour uplift zone map
-    cate_{treatment}__{outcome}.tif   — CATE GeoTIFF for QGIS/GEE
+    cate_{treatment}__{outcome}.png: CATE + uncertainty (two-panel)
+    uplift_{treatment}__{outcome}.png: three-colour uplift zone map
+    cate_{treatment}__{outcome}.tif: CATE GeoTIFF for QGIS/GEE
 
 One additional output per treatment proxy:
-    raw_{treatment}.png               — raw proxy spatial distribution
-    raw_{treatment}.tif               — raw proxy GeoTIFF
+    raw_{treatment}.png: raw proxy spatial distribution
+    raw_{treatment}.tif: raw proxy GeoTIFF
 
 One summary figure for all treatment-outcome ATE pairs:
     ate_summary.png
@@ -74,17 +74,28 @@ UNCERTAINTY_CMAP   = "YlOrRd"
 TREATMENT_CMAPS = {
     "irrigation_proxy"   : "Blues",
     "sowing_doy"         : "plasma_r",
+    "sowing_onset"       : "plasma_r",
     "cover_crop_proxy"   : "Greens",
     "fertilisation_proxy": "YlOrBr",
     "rotation_proxy"     : "Purples",
 }
 
 TREATMENT_LABELS = {
-    "irrigation_proxy"   : "Irrigation Proxy (LSWI seasonal integral)",
-    "sowing_doy"         : "Sowing DOY (harmonic peak phase, day of year)",
-    "cover_crop_proxy"   : "Cover Crop Proxy (winter NDVI mean)",
-    "fertilisation_proxy": "Fertilisation Proxy (peak-season EVI mean)",
-    "rotation_proxy"     : "Rotation Proxy (inter-annual NDVI CV)",
+    # v1 (legacy) definitions, as in the submitted manuscript
+    "irrigation_proxy"   : "Irrigation proxy",
+    "sowing_doy"         : "Sowing proxy (timing of the annual NDVI minimum, day of year)",
+    "cover_crop_proxy"   : "Cover-crop proxy (summer vegetation, 0/1)",
+    "fertilisation_proxy": "Fertilisation proxy",
+    "rotation_proxy"     : "Rotation proxy",
+    # v2 definitions (dml/proxies.py)
+    "sowing_onset"       : "Green-up onset (days after 1 October)",
+}
+TREATMENT_LABELS_V2 = {
+    "irrigation_proxy"   : "Irrigation proxy (dry-season summer NDVI)",
+    "sowing_onset"       : "Green-up onset (days after 1 October)",
+    "cover_crop_proxy"   : "Summer soil cover, radar VH-VV >= -7 dB (0/1)",
+    "fertilisation_proxy": "Fertilisation proxy (CCCI, 1 Jan to 15 Feb)",
+    "rotation_proxy"     : "Rotation proxy (RMS change of Oct to Jan NDVI profile)",
 }
 
 
@@ -133,8 +144,8 @@ def _append_uplift_counts(gdf, treatment, outcome, csv_path):
     """
     Record band counts at two levels, because multi-season inputs carry one
     row per location AND season:
-      rows       — classification of cell-season rows;
-      locations  — CATE averaged over seasons per location, classified with
+      rows: classification of cell-season rows;
+      locations: CATE averaged over seasons per location, classified with
                    the same +/-0.5 SD rule on the location-level SD.
     """
     loc = (gdf.assign(klon=gdf["longitude"].round(6), klat=gdf["latitude"].round(6))
@@ -176,7 +187,7 @@ def plot_cate_map(gdf, treatment, outcome, output_path, aoi_gdf=None):
 
     Parameters
     ----------
-    gdf : gpd.GeoDataFrame  — output of build_geodataframe()
+    gdf : gpd.GeoDataFrame: output of build_geodataframe()
     treatment : str
     outcome : str
     output_path : Path
@@ -241,7 +252,7 @@ def plot_cate_map(gdf, treatment, outcome, output_path, aoi_gdf=None):
     axes[1].set_axis_off()
 
     plt.suptitle(
-        f"CausalForestDML — {treatment.replace('_',' ')} on {outcome}",
+        f"CausalForestDML: {treatment.replace('_',' ')} on {outcome}",
         fontsize=12, y=1.01,
     )
     plt.tight_layout()
@@ -256,9 +267,9 @@ def plot_cate_map(gdf, treatment, outcome, output_path, aoi_gdf=None):
 def plot_uplift_map(gdf, treatment, outcome, output_path, aoi_gdf=None):
     """
     Three-colour uplift classification map:
-        green  — positive response zone (CATE > +0.5 SD)
-        red    — negative response zone (CATE < -0.5 SD)
-        grey   — neutral zone
+        green: positive response zone (CATE > +0.5 SD)
+        red: negative response zone (CATE < -0.5 SD)
+        grey: neutral zone
     """
     gdf_wm = gdf.to_crs(epsg=3857)
     aoi_wm = aoi_gdf.to_crs(epsg=3857) if aoi_gdf is not None else None
@@ -279,15 +290,15 @@ def plot_uplift_map(gdf, treatment, outcome, output_path, aoi_gdf=None):
     n_neg = (gdf["uplift"] == "negative").sum()
     n_neu = (gdf["uplift"] == "neutral").sum()
     legend_patches = [
-        mpatches.Patch(color="#2ca02c", label=f"Positive uplift (n={n_pos})"),
-        mpatches.Patch(color="#aec7e8", label=f"Neutral        (n={n_neu})"),
-        mpatches.Patch(color="#d62728", label=f"Negative       (n={n_neg})"),
+        mpatches.Patch(color="#2ca02c", label=f"Estimate > +0.5 SD (n={n_pos})"),
+        mpatches.Patch(color="#aec7e8", label=f"Within +/-0.5 SD   (n={n_neu})"),
+        mpatches.Patch(color="#d62728", label=f"Estimate < -0.5 SD (n={n_neg})"),
     ]
     ax.legend(handles=legend_patches, loc="lower left", fontsize=9,
               framealpha=0.9)
     ax.set_title(
-        f"Uplift Zones: {treatment.replace('_',' ')} → {outcome}\n"
-        f"(thresholds: ±{UPLIFT_HIGH_THRESH} SD of CATE)",
+        f"Sign classes of conditional estimates: {treatment.replace('_',' ')} -> {outcome}\n"
+        f"(+/-{UPLIFT_HIGH_THRESH} SD of the estimates; descriptive, not significance tests)",
         fontsize=11, pad=10,
     )
     ax.set_axis_off()
@@ -305,7 +316,7 @@ def export_cate_geotiff(gdf, treatment, outcome, output_path, scale_m=1000):
     """
     Rasterise CATE point estimates onto a regular grid and write a GeoTIFF.
 
-    Uses nearest-neighbour assignment — exact for regular GEE grid outputs.
+    Uses nearest-neighbour assignment: exact for regular GEE grid outputs.
     Falls back silently if rasterio is not installed.
     """
     if not HAS_RASTERIO:
@@ -411,9 +422,9 @@ def plot_raw_treatment_maps(data, output_dir, scale_m=1000,
     modelling, as context for reading the effect maps.
 
     Outputs per treatment:
-        raw_{treatment}.png  — single-panel choropleth (2nd percentile
+        raw_{treatment}.png: single-panel choropleth (2nd percentile
                                to 98th percentile colour stretch)
-        raw_{treatment}.tif  — GeoTIFF for QGIS/GEE (if rasterio present)
+        raw_{treatment}.tif: GeoTIFF for QGIS/GEE (if rasterio present)
 
     Parameters
     ----------
@@ -444,7 +455,9 @@ def plot_raw_treatment_maps(data, output_dir, scale_m=1000,
             vals = data.T[treatment].values
 
         cmap_name = TREATMENT_CMAPS.get(treatment, "viridis")
-        label     = TREATMENT_LABELS.get(treatment,
+        _labels = (TREATMENT_LABELS_V2 if getattr(data, "spec", None) == "v2"
+                   else TREATMENT_LABELS)
+        label     = _labels.get(treatment,
                       treatment.replace("_", " ").title())
 
         df = pd.DataFrame({

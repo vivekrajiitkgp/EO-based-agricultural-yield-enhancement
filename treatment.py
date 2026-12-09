@@ -7,11 +7,11 @@ Derives binary and continuous treatment proxies from EO time series.
 These proxies approximate the agricultural practices whose causal effects
 on yield we want to estimate via DML:
 
-    IRRIGATION      — persistent greenness / soil moisture during dry season
-    SOWING_DATE     — onset of greenup relative to seasonal median
-    COVER_CROPPING  — vegetation presence during summer fallow window
-    FERTILISATION   — rate and peak of green-up (indirect proxy)
-    CROP_ROTATION   — inter-annual dissimilarity of peak-season NDVI
+    IRRIGATION: persistent greenness / soil moisture during dry season
+    SOWING_DATE: onset of greenup relative to seasonal median
+    COVER_CROPPING: vegetation presence during summer fallow window
+    FERTILISATION: rate and peak of green-up (indirect proxy)
+    CROP_ROTATION: inter-annual dissimilarity of peak-season NDVI
 
 Each function returns an ee.Image (one band per proxy, one value per pixel
 per season) suitable for stacking into the DML treatment/covariate layer.
@@ -22,7 +22,7 @@ Each proxy is constructed from EO time series rather than ground-truth
 labels. The agronomic and methodological justification for each:
 
     IRRIGATION: dry-season NDVI persistence plus SAR soil moisture.
-    Rainfed fields dry out during Mediterranean summer (Jun-Sep);
+    Rainfed fields dry out during Mediterranean summer (Jun to Sep);
     irrigated fields maintain elevated NDVI and soil moisture signal.
     Basis: Bazzi et al. (2019, Remote Sensing); Dari et al. (2022,
     Remote Sensing of Environment); Peña-Arancibia et al. (2014,
@@ -132,21 +132,24 @@ def _aoi_relative(img, band, aoi, scale, lo=None, hi=None, fallback=0.5):
     stats = img.select(band).reduceRegion(
         reducer   = ee.Reducer.percentile([lo, hi]),
         geometry  = aoi,
-        scale     = scale,
+        scale     = max(float(scale), 250.0),
         maxPixels = NORM_MAX_PIX,
         bestEffort= True,
+        tileScale = 4,
     )
-    p_lo = ee.Number(stats.get(f"{band}_p{lo}"))
-    p_hi = ee.Number(stats.get(f"{band}_p{hi}"))
+    # reduceRegion returns null for an empty region. ee.Algorithms.IsEqual
+    # returns a ComputedObject without .Not(), which crashed v1.1.0 with an
+    # AttributeError; firstNonNull absorbs the null server-side instead.
+    p_lo = ee.Number(ee.List([stats.get(f"{band}_p{lo}"), 0])
+                       .reduce(ee.Reducer.firstNonNull()))
+    p_hi = ee.Number(ee.List([stats.get(f"{band}_p{hi}"), 0])
+                       .reduce(ee.Reducer.firstNonNull()))
 
-    # Guard: null (empty region) or zero-width range
-    valid = (ee.Algorithms.IsEqual(p_lo, None).Not()
-             .And(ee.Algorithms.IsEqual(p_hi, None).Not()))
-    span  = ee.Number(ee.Algorithms.If(valid, p_hi.subtract(p_lo), 0))
-    ok    = ee.Number(ee.Algorithms.If(span.abs().gt(1e-12), 1, 0))
+    span = p_hi.subtract(p_lo)
+    ok   = span.abs().gt(1e-12)
 
     stretched = img.select(band).subtract(
-        ee.Image.constant(ee.Number(ee.Algorithms.If(valid, p_lo, 0)))
+        ee.Image.constant(p_lo)
     ).divide(
         ee.Image.constant(ee.Number(ee.Algorithms.If(ok, span, 1)))
     ).clamp(0, 1)
@@ -154,7 +157,7 @@ def _aoi_relative(img, band, aoi, scale, lo=None, hi=None, fallback=0.5):
     return ee.Image(ee.Algorithms.If(
         ok,
         stretched,
-        ee.Image.constant(fallback).rename(band).toFloat(),
+        ee.Image.constant(fallback).toFloat(),
     )).rename(band)
 
 
@@ -163,8 +166,8 @@ def _aoi_relative(img, band, aoi, scale, lo=None, hi=None, fallback=0.5):
 # Irrigation proxy
 # ---------------------------------------------------------------------------
 # Principle: rainfed fields dry out during the Mediterranean summer
-# (Jun–Sep). Irrigated fields maintain elevated NDVI and soil moisture.
-# We compare dry-season mean NDVI/LSWI to the full-season mean —
+# (Jun to Sep). Irrigated fields maintain elevated NDVI and soil moisture.
+# We compare dry-season mean NDVI/LSWI to the full-season mean: 
 # a large ratio indicates active irrigation.
 # S1 VH backscatter supports the signal: wet soil stays elevated in VH.
 
@@ -229,7 +232,7 @@ def _irrigation_proxy(s2, s1, season, aoi=None, scale=100):
 # ---------------------------------------------------------------------------
 # Principle: sowing date determines the trajectory of early-season NDVI.
 # We estimate it as the day of year at which NDVI first crosses a
-# threshold above the pre-season baseline — i.e. greenup onset.
+# threshold above the pre-season baseline: i.e. greenup onset.
 # Derived from the harmonic phase (sin1/cos1 coefficients) for efficiency:
 # phase = atan2(sin1, cos1) → convert to day-of-year.
 
@@ -237,13 +240,13 @@ def _sowing_date_proxy(coef_img, band="NDVI", aoi=None, scale=100):
     """
     Sowing date proxy from harmonic phase of annual cycle.
 
-    Phase is converted from radians to day-of-year (1–365).
+    Phase is converted from radians to day-of-year (1-365).
     Earlier sowing (smaller DOY) = earlier greenup.
 
     Parameters
     ----------
     coef_img : ee.Image
-        Output of harmonics.fit_harmonics() — must contain
+        Output of harmonics.fit_harmonics(): must contain
         {band}_cos1 and {band}_sin1 bands.
     band : str
         Index band to use for greenup detection. Default 'NDVI'.
@@ -284,7 +287,7 @@ def _sowing_date_proxy(coef_img, band="NDVI", aoi=None, scale=100):
 # ---------------------------------------------------------------------------
 # Cover cropping proxy
 # ---------------------------------------------------------------------------
-# Principle: cover crops are sown during the fallow window (Jul–Sep in
+# Principle: cover crops are sown during the fallow window (Jul to Sep in
 # Cyprus) and appear as low-to-moderate NDVI where bare soil is expected.
 # We flag pixels where fallow-window NDVI exceeds a threshold above the
 # bare soil baseline, while excluding pixels already classified as irrigated
@@ -303,7 +306,7 @@ def _cover_cropping_proxy(s2, irrigation_proxy, season, aoi=None, scale=100):
     s2 : ee.ImageCollection
         Cloud-masked S2 collection with NDVI band.
     irrigation_proxy : ee.Image
-        Output of _irrigation_proxy() — used to exclude irrigated pixels.
+        Output of _irrigation_proxy(): used to exclude irrigated pixels.
     season : dict
         {"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}
 
@@ -341,8 +344,8 @@ def _cover_cropping_proxy(s2, irrigation_proxy, season, aoi=None, scale=100):
 # Principle: nitrogen availability drives the rate of early-season greenup
 # and the peak NDVI attained. We approximate it as the slope of NDVI
 # increase from sowing to peak (c1 trend coefficient) combined with
-# peak seasonal NDVI. This is a weak proxy — fertilisation lacks a
-# strong direct surface signature — and should be accompanied by
+# peak seasonal NDVI. This is a weak proxy: fertilisation lacks a
+# strong direct surface signature: and should be accompanied by
 # residual-bias sensitivity analysis in the DML stage.
 
 def _fertilisation_proxy(coef_img, s2, season, aoi=None, scale=100):
@@ -365,17 +368,17 @@ def _fertilisation_proxy(coef_img, s2, season, aoi=None, scale=100):
         Single-band image 'fertilisation_proxy' (unbounded, normalised
         to approximate [0, 1] over typical cropland ranges).
     """
-    # Harmonic trend slope (c1) — rate of change per year
+    # Harmonic trend slope (c1): rate of change per year
     trend = coef_img.select("NDVI_c1")
 
-    # Peak NDVI during growing season (Feb–May for winter cereals in Cyprus)
+    # Peak NDVI during growing season (Feb to May for winter cereals in Cyprus)
     year = ee.Date(season["start"]).get("year").add(1)
     peak_start = ee.Date.fromYMD(year, 2, 1)
     peak_end   = ee.Date.fromYMD(year, 5, 31)
 
     ndvi_peak = _safe_max(s2.filterDate(peak_start, peak_end), "NDVI", 0.0)
 
-    # DEFINITION (single, authoritative — matches the report text):
+    # DEFINITION (single, authoritative: matches the report text):
     #   fertilisation_proxy = 0.5 * normalised(NDVI harmonic trend c1)
     #                       + 0.5 * normalised(peak-season NDVI max)
     #
@@ -417,12 +420,12 @@ def _crop_rotation_proxy(s2, seasons, aoi=None, scale=100):
     s2 : ee.ImageCollection
         Cloud-masked S2 collection with NDVI band.
     seasons : dict
-        config.SEASONS dict — all years to compare.
+        config.SEASONS dict: all years to compare.
 
     Returns
     -------
     ee.Image
-        Single-band image 'rotation_proxy' (SD units, typically 0–0.3).
+        Single-band image 'rotation_proxy' (SD units, typically 0-0.3).
     """
     peak_ndvi_images = []
 
@@ -459,7 +462,7 @@ def build_treatment_stack(s2, s1, coef_img, season_year, aoi=None, scale=100):
     s1 : ee.ImageCollection
         Output of ingest.sentinel1.build_s1_collection().
     coef_img : ee.Image
-        Output of harmonics.fit_harmonics() — used for sowing date
+        Output of harmonics.fit_harmonics(): used for sowing date
         and fertilisation proxies.
     season_year : int
         Target year key from config.SEASONS (e.g. 2021).
@@ -473,7 +476,7 @@ def build_treatment_stack(s2, s1, coef_img, season_year, aoi=None, scale=100):
         irrigation_proxy, sowing_doy, cover_crop_proxy,
         fertilisation_proxy, rotation_proxy.
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     season = SEASONS[season_year]
 
     irrigation    = _irrigation_proxy(s2, s1, season, aoi=aoi, scale=scale)

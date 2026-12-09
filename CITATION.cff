@@ -2,17 +2,19 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "CausalML4Agri: causal machine learning on Earth-observation crop proxies"
 type: software
-version: "1.1.0"
-date-released: "2026-10-23"
+version: "2.0.2"
+date-released: "2026-12-09"
 license: MIT
 authors:
   - family-names: Raj
     given-names: Vivek
-    affiliation: "CNR-IRSA, National Research Council of Italy"
+    affiliation: "GeoIntelligence Exploration UG, Celle, Germany; CNR-IRSA, National Research Council of Italy"
+    email: vivek.raj@geointelligence-exploration.com
   - family-names: Schiano Di Cola
     given-names: Vincenzo
     affiliation: "CNR-IRSA, National Research Council of Italy"
     email: vincenzoschianodicola@cnr.it
+    orcid: "https://orcid.org/0000-0001-7486-4918"
   - family-names: Berardi
     given-names: Marco
     affiliation: "CNR-IRSA, National Research Council of Italy"
@@ -23,4 +25,6 @@ keywords:
   - Earth observation
   - Google Earth Engine
   - rainfed cereal
+  - Sentinel-1
+  - Sentinel-2
   - Cyprus

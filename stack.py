@@ -6,16 +6,16 @@ Covariate stack assembly for the Cyprus Agricultural Causal ML Pipeline.
 Merges all upstream layers into a single per-pixel, per-season feature
 matrix ready for DML nuisance model fitting:
 
-    Harmonics coefficients  — 42 bands (7 inputs × 6 coefficients)
+    Harmonics coefficients: 42 bands (7 inputs × 6 coefficients)
                               primary phenological confounders
-    Treatment proxies       —  5 bands (irrigation, sowing, cover,
+    Treatment proxies: 5 bands (irrigation, sowing, cover,
                                fertilisation, rotation)
-    Outcome variables       —  3 bands (peak_evi, ndvi_integral, greenup_rate)
-    Soil properties         —  6 bands (bdod, cec, clay, sand, soc, phh2o)
-    Terrain                 —  3 bands (elevation, slope, aspect)
-                              from SRTM 30m — captures topographic
+    Outcome variables: 3 bands (peak_evi, ndvi_integral, greenup_rate)
+    Soil properties: 6 bands (bdod, cec, clay, sand, soc, phh2o)
+    Terrain: 3 bands (elevation, slope, aspect)
+                              from SRTM 30m: captures topographic
                               confounding on yield and irrigation access
-    Spatial coordinates     —  2 bands (longitude, latitude)
+    Spatial coordinates: 2 bands (longitude, latitude)
                               needed for geographic cross-fitting folds
 
 All layers are reprojected to a common CRS and scale before stacking.
@@ -72,7 +72,7 @@ def _build_coordinates(aoi):
     """
     Add longitude and latitude as explicit image bands.
 
-    These are required for geographic cross-fitting — the DML stage
+    These are required for geographic cross-fitting: the DML stage
     uses spatial coordinates to define out-of-partition folds, ensuring
     that nuisance model residuals are computed on held-out spatial blocks
     rather than the same pixels used for fitting.
@@ -153,7 +153,7 @@ def build_full_stack(
     from treatment import build_treatment_stack
     from outcome import build_outcome_stack
 
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     cfg_scale_m = scale_m
 
     # --- Build each layer ---
@@ -171,12 +171,12 @@ def build_full_stack(
 
     # --- Stack all layers ---
     full_stack = (ee.Image.cat([
-                    coef_img,        # 42 bands — harmonics
-                    treatment_img,   #  5 bands — treatment proxies
-                    outcome_img,     #  3 bands — outcome variables
-                    soil_repr,       #  6 bands — soil properties
-                    terrain_repr,    #  3 bands — terrain
-                    coords_img,      #  2 bands — spatial coordinates
+                    coef_img,        # 42 bands: harmonics
+                    treatment_img,   #  5 bands: treatment proxies
+                    outcome_img,     #  3 bands: outcome variables
+                    soil_repr,       #  6 bands: soil properties
+                    terrain_repr,    #  3 bands: terrain
+                    coords_img,      #  2 bands: spatial coordinates
                  ])
                  .clip(aoi)
                  .set("season_year", season_year)
@@ -252,7 +252,7 @@ def print_band_inventory(stack_img):
                             ["longitude","latitude"]],
     }
 
-    print(f"\nCovariate stack — {total} bands total")
+    print(f"\nCovariate stack: {total} bands total")
     print("-" * 40)
     for group, blist in groups.items():
         print(f"  {group:14s} : {len(blist):3d} bands")

@@ -6,10 +6,10 @@ Causal ML Pipeline.
 
 Produces a cloud-masked, band-renamed ImageCollection with four
 vegetation/water indices appended per image:
-    NDVI  — normalised difference vegetation index
-    EVI   — enhanced vegetation index (less NIR saturation)
-    NDWI  — normalised difference water index (Gao 1996, SWIR-based)
-    LSWI  — land surface water index (NIR / SWIR1 ratio variant)
+    NDVI: normalised difference vegetation index
+    EVI: enhanced vegetation index (less NIR saturation)
+    NDWI: normalised difference water index (Gao 1996, SWIR-based)
+    LSWI: land surface water index (NIR / SWIR1 ratio variant)
 
 All four feed directly into the harmonics model in harmonics.py.
 
@@ -112,7 +112,7 @@ def _add_evi(img):
 
 def _add_ndwi(img):
     # NDWI (Gao 1996) = (NIR - SWIR1) / (NIR + SWIR1)
-    # Sensitive to canopy water content — complements NDVI under drought stress
+    # Sensitive to canopy water content: complements NDVI under drought stress
     ndwi = img.normalizedDifference(["nir", "swir1"]).rename("NDWI")
     return img.addBands(ndwi)
 
@@ -125,12 +125,23 @@ def _add_lswi(img):
     return img.addBands(lswi)
 
 
+def _add_ndre(img):
+    # NDRE = (B8A - B5) / (B8A + B5): narrow NIR against the first red-edge
+    # band. Both bands are 20 m. Red-edge reflectance responds to canopy
+    # chlorophyll with less saturation than red, which is why NDRE (and the
+    # canopy chlorophyll content index built from it, see dml/proxies.py)
+    # is used for the canopy nitrogen-status proxy of pipeline v2.
+    ndre = img.normalizedDifference(["nir2", "re1"]).rename("NDRE")
+    return img.addBands(ndre)
+
+
 def _add_all_indices(img):
-    """Chain all four index additions onto one image."""
+    """Chain all index additions onto one image."""
     img = _add_ndvi(img)
     img = _add_evi(img)
     img = _add_ndwi(img)
     img = _add_lswi(img)
+    img = _add_ndre(img)
     return img
 
 
@@ -144,6 +155,8 @@ def build_s2_collection(
     end=None,
     add_indices=True,
     filter_coverage=True,
+    verify=True,
+    nodata_thresh=None,
 ):
     """
     Build a cloud-masked Sentinel-2 SR ImageCollection with indices.
@@ -159,15 +172,19 @@ def build_s2_collection(
     add_indices : bool
         If True, appends NDVI, EVI, NDWI, LSWI bands. Default True.
     filter_coverage : bool
-        If True, drops images with excessive cloud/nodata. Default True.
+        If True, drops images with excessive cloud/nodata over the part of
+        the AOI they cover. Default True.
+    verify : bool
+        If True, counts the images once (one blocking call) and stops with
+        an explicit error when the collection is empty. Default True.
 
     Returns
     -------
     ee.ImageCollection
-        Images with bands: blue, green, red, re1–re3, nir, nir2,
+        Images with bands: blue, green, red, re1 to re3, nir, nir2,
         swir1, swir2, cloud_prob, SCL [+ NDVI, EVI, NDWI, LSWI].
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
     start = start or START_DATE
     end   = end   or END_DATE
 
@@ -192,19 +209,43 @@ def build_s2_collection(
 
     # Drop near-empty images
     # GEE requires setting a property via .map() first, then filtering on it.
+    thresh = S2_NODATA_THRESH if nodata_thresh is None else float(nodata_thresh)
     if filter_coverage:
+        # Keep images that are mostly clear over the part of the AOI they
+        # actually cover. Measuring the valid fraction over the whole AOI
+        # silently assumes the AOI fits inside one Sentinel-2 granule: it
+        # does for the Cyprus sub-areas, but for larger AOIs (e.g. the
+        # Tavoliere, 63 x 66 km) no single image covers 90% of the AOI,
+        # every image is dropped, and every S2-derived band collapses to its
+        # fill value. Intersecting with the image footprint keeps the
+        # intended meaning and is independent of AOI size.
+        def _tag_valid_frac(img):
+            footprint = img.geometry().intersection(aoi, ee.ErrorMargin(100))
+            frac = (img.select("NDVI").mask()
+                       .reduceRegion(
+                           reducer   = ee.Reducer.mean(),
+                           geometry  = footprint,
+                           scale     = 500,
+                           maxPixels = 1e8,
+                           bestEffort= True,
+                       ).getNumber("NDVI"))
+            return img.set("valid_frac", frac)
+
         collection = (collection
-                      .map(lambda img: img.set(
-                          "valid_frac",
-                          img.select("NDVI").mask()
-                             .reduceRegion(
-                                 reducer=ee.Reducer.mean(),
-                                 geometry=aoi,
-                                 scale=500,
-                                 maxPixels=1e8
-                             ).getNumber("NDVI")
-                      ))
-                      .filter(ee.Filter.gte("valid_frac", 1.0 - S2_NODATA_THRESH)))
+                      .map(_tag_valid_frac)
+                      .filter(ee.Filter.gte("valid_frac", 1.0 - thresh)))
+
+    if verify:
+        n = int(collection.size().getInfo())
+        print(f"[s2] Collection built: {n} image(s) after cloud/coverage filtering.")
+        if n == 0:
+            raise RuntimeError(
+                "Sentinel-2 collection is EMPTY after filtering. Every S2-derived "
+                "band would be a fill value. Check the AOI, the date range and "
+                f"nodata threshold={thresh}.")
+        if n < 20:
+            print(f"[s2] WARNING: only {n} image(s); harmonic fits and window "
+                  "composites will be poorly constrained.")
 
     return collection
 
@@ -248,7 +289,7 @@ def seasonal_median(s2_collection, season_dict):
 if __name__ == "__main__":
     ee.Initialize(project="enfield-eos")
 
-    s2 = build_s2_collection()
+    s2 = build_s2_collection(aoi=ee.Geometry.Rectangle([32.35, 34.68, 32.65, 34.85]))
 
     count = s2.size().getInfo()
     print(f"Images in collection : {count}")

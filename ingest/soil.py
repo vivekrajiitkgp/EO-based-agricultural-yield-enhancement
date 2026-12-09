@@ -6,18 +6,18 @@ Causal ML Pipeline.
 
 Loads six soil properties from the ISRIC SoilGrids 250m v2.0 dataset
 available as GEE assets. All layers are static (no time dimension) and
-serve exclusively as confounders in the DML adjustment set — they capture
+serve exclusively as confounders in the DML adjustment set: they capture
 baseline soil conditions that influence both treatment assignment (e.g.
 irrigation is more common on sandy soils) and yield outcomes independently
 of any agricultural practice.
 
-Properties loaded (surface horizon, 0–30 cm depth average):
-    bdod   — bulk density (cg/cm³)
-    cec    — cation exchange capacity (mmol/kg)
-    clay   — clay content (g/kg)
-    sand   — sand content (g/kg)
-    soc    — soil organic carbon (dg/kg)
-    phh2o  — soil pH in water (pH × 10)
+Properties loaded (surface horizon, 0-30 cm depth average):
+    bdod: bulk density (cg/cm³)
+    cec: cation exchange capacity (mmol/kg)
+    clay: clay content (g/kg)
+    sand: sand content (g/kg)
+    soc: soil organic carbon (dg/kg)
+    phh2o: soil pH in water (pH × 10)
 
 Each property is loaded as a single-band image, rescaled to standard
 units, and stacked into one multi-band soil covariate image.
@@ -90,7 +90,7 @@ SOILGRIDS_LAYERS = {
 
 def _load_property(name, spec, aoi):
     """
-    Load one SoilGrids property, average the 0–30 cm depth slices,
+    Load one SoilGrids property, average the 0-30 cm depth slices,
     rescale to standard units, and clip to AOI.
 
     Returns a single-band ee.Image named after the property.
@@ -126,7 +126,7 @@ def build_soil_stack(aoi=None):
         Native SoilGrids resolution ~250 m; reproject to SCALE_M
         using .reproject() downstream in stack.py if needed.
     """
-    if aoi is None: raise ValueError("aoi must be provided — pass cfg.aoi")
+    if aoi is None: raise ValueError("aoi must be provided: pass cfg.aoi")
 
     layers = [
         _load_property(name, spec, aoi)

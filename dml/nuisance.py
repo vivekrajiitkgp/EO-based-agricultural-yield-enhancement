@@ -61,6 +61,7 @@ _INNER = _inner_threads()
 from sklearn.ensemble import (
     RandomForestRegressor,
     GradientBoostingRegressor,
+    HistGradientBoostingRegressor,
     StackingRegressor,
 )
 from sklearn.linear_model import ElasticNetCV
@@ -99,6 +100,19 @@ def _make_gradient_boosting():
         learning_rate=0.05,
         max_depth=4,
         subsample=0.8,
+        random_state=42,
+    )
+
+
+def _make_hist_gradient_boosting():
+    """Histogram gradient boosting: same model class as GBM, far faster."""
+    return HistGradientBoostingRegressor(
+        max_iter=300,
+        learning_rate=0.05,
+        max_leaf_nodes=31,
+        min_samples_leaf=20,
+        l2_regularization=0.0,
+        early_stopping=False,
         random_state=42,
     )
 
@@ -143,14 +157,17 @@ def _make_catboost():
         return _make_gradient_boosting()
 
 
-def _make_stacking_ensemble(include_catboost=False):
+def _make_stacking_ensemble(include_catboost=False, boosting="gbm"):
     """
     Stack base learners with ElasticNet as meta-learner.
     include_catboost=True adds CatBoost as a 4th base learner.
+    boosting="hgb" uses histogram gradient boosting instead of the
+    (much slower) exact GradientBoostingRegressor of v1.
     """
     estimators = [
         ("rf",   _make_random_forest()),
-        ("gbm",  _make_gradient_boosting()),
+        (boosting, _make_hist_gradient_boosting() if boosting == "hgb"
+                   else _make_gradient_boosting()),
         ("enet", _make_elasticnet()),
     ]
     if include_catboost:
@@ -161,7 +178,7 @@ def _make_stacking_ensemble(include_catboost=False):
     return StackingRegressor(
         estimators=estimators,
         final_estimator=meta,
-        cv=5,
+        cv=int(os.environ.get("AGRI_STACK_CV", "5")),
         n_jobs=2,
     )
 
@@ -173,11 +190,19 @@ def _make_stacking_ensemble(include_catboost=False):
 LEARNERS = {
     "rf"        : _make_random_forest,
     "gbm"       : _make_gradient_boosting,
+    "hgb"       : _make_hist_gradient_boosting,
     "elasticnet": _make_elasticnet,
     "catboost"  : _make_catboost,
     "stacking"  : _make_stacking_ensemble,
+    # v1 ensemble (RF + exact GBM + elastic net + CatBoost), used for the
+    # submitted manuscript
     "stacking4" : lambda: _make_stacking_ensemble(include_catboost=True),
+    # v2 default: the same four model classes with histogram boosting,
+    # which makes repeated cross-fitting affordable
+    "stacking4h": lambda: _make_stacking_ensemble(include_catboost=True,
+                                                  boosting="hgb"),
 }
+STACKING_LEARNERS = ("stacking", "stacking4", "stacking4h")
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +395,7 @@ def fit_nuisance_models(
                          f"Choose from: {list(LEARNERS.keys())}")
 
     model_fn = LEARNERS[learner]
-    track    = learner in ("stacking", "stacking4")
+    track    = learner in STACKING_LEARNERS
 
     X      = data.X
     T      = data.T
@@ -442,7 +467,7 @@ def nuisance_r2(data, residuals, output_dir=None, verbose=True):
     For stacking/stacking4 runs, also writes learner_metrics.csv with
     per-base-learner R2 (RF vs GBM vs ElasticNet vs CatBoost).
 
-    R2 < 0 means the model performs worse than predicting the mean —
+    R2 < 0 means the model performs worse than predicting the mean: 
     a warning sign that confounders are insufficient or the learner
     is underfitting.
 
@@ -452,8 +477,8 @@ def nuisance_r2(data, residuals, output_dir=None, verbose=True):
     residuals : Residuals
     output_dir : str or Path, optional
         If provided, writes:
-            {output_dir}/r2_summary.csv       — overall per-variable R2
-            {output_dir}/learner_metrics.csv  — per-base-learner R2
+            {output_dir}/r2_summary.csv: overall per-variable R2
+            {output_dir}/learner_metrics.csv: per-base-learner R2
                                                 (stacking only)
     verbose : bool
 
@@ -546,3 +571,168 @@ def nuisance_r2(data, residuals, output_dir=None, verbose=True):
 # ---------------------------------------------------------------------------
 # Sanity check
 # ---------------------------------------------------------------------------
+
+
+# ===========================================================================
+# Pipeline v2: generic cross-fitting over repeated spatial partitions
+# ===========================================================================
+
+def _outer_jobs(n_tasks, n_rows, n_jobs=-1):
+    """
+    Concurrent worker processes. Each worker holds a read-only map of X plus
+    the ensembles it fits; tree ensembles on a million-row matrix are much
+    larger than the data, so the default shrinks with the row count.
+    Override with AGRI_OUTER_JOBS.
+    """
+    env = os.environ.get("AGRI_OUTER_JOBS")
+    if env:
+        try:
+            return max(1, min(int(env), n_tasks))
+        except ValueError:
+            pass
+    cpu = os.cpu_count() or 8
+    cap = max(1, cpu // max(_INNER, 1))
+    if n_jobs and n_jobs > 0:
+        cap = min(cap, n_jobs)
+    if n_rows > 1_000_000:
+        cap = min(cap, 3)
+    elif n_rows > 400_000:
+        cap = min(cap, 4)
+    return max(1, min(cap, 8, n_tasks))
+
+
+def learner_settings(learner):
+    """Hyperparameters of every base and meta learner, for the run record."""
+    model = LEARNERS[learner]()
+    out = {"learner": learner}
+
+    def _clean(params):
+        keep = {}
+        for k, v in params.items():
+            if isinstance(v, (int, float, str, bool, type(None))):
+                keep[k] = v
+            elif isinstance(v, (list, tuple)) and all(
+                    isinstance(e, (int, float, str, bool)) for e in v):
+                keep[k] = list(v)
+        return keep
+    if hasattr(model, "estimators"):
+        out["stacking_cv"] = model.cv
+        for name, est in model.estimators:
+            if hasattr(est, "steps"):
+                est = est.steps[-1][1]
+            out[name] = {"class": type(est).__name__, **_clean(est.get_params())}
+        meta = model.final_estimator
+        out["meta"] = {"class": type(meta).__name__, **_clean(meta.get_params())}
+    else:
+        est = model.steps[-1][1] if hasattr(model, "steps") else model
+        out["model"] = {"class": type(est).__name__, **_clean(est.get_params())}
+    return out
+
+
+def _fit_task(task):
+    """
+    One (repetition, target): fit every fold sequentially and return the
+    out-of-fold residuals. Runs in a worker process; inner native threads
+    are capped at _INNER so that workers do not oversubscribe the host.
+    """
+    import time as _time
+    from threadpoolctl import threadpool_limits
+
+    (rep, key, X, y, splits, learner, track) = task
+    t0 = _time.time()
+    model_fn = LEARNERS[learner]
+    res = np.full(len(y), np.nan)
+    base_pred = {}
+    with threadpool_limits(limits=_INNER):
+        for train_idx, test_idx in splits:
+            ytr = y[train_idx]
+            if np.nanstd(ytr) < 1e-10:
+                res[test_idx] = y[test_idx] - float(np.nanmean(ytr))
+                continue
+            model = model_fn()
+            model.fit(X[train_idx], ytr)
+            res[test_idx] = y[test_idx] - model.predict(X[test_idx])
+            if track and hasattr(model, "named_estimators_"):
+                for name, est in model.named_estimators_.items():
+                    if name not in base_pred:
+                        base_pred[name] = np.full(len(y), np.nan)
+                    base_pred[name][test_idx] = est.predict(X[test_idx])
+    ss_tot = np.nansum((y - np.nanmean(y)) ** 2) + 1e-12
+    r2 = float(1 - np.nansum(res ** 2) / ss_tot)
+    base_r2 = {}
+    for name, pred in base_pred.items():
+        ok = np.isfinite(pred)
+        base_r2[name] = float(1 - np.nansum((y[ok] - pred[ok]) ** 2) / ss_tot)
+    return rep, key, res, r2, base_r2, _time.time() - t0
+
+
+def crossfit(X_sets, targets, split_sets, learner="stacking4h", n_jobs=-1,
+             verbose=True, label="nuisance"):
+    """
+    Cross-fitted residuals for many targets over repeated partitions.
+
+    Parameters
+    ----------
+    X_sets : dict name -> 2-D float array
+        Adjustment-set matrices (e.g. "base", "fertilisation_proxy").
+    targets : list of (key, x_set_name, y_array)
+        key identifies the target in the result, e.g. ("base", "peak_evi").
+    split_sets : list over repetitions of [(train_idx, test_idx), ...]
+    learner : name in LEARNERS
+
+    Returns
+    -------
+    dict with
+        "res"     : {(rep, key): residual array}
+        "r2"      : {(rep, key): out-of-fold R2}
+        "base_r2" : {(rep, key): {learner_name: R2}}
+    """
+    import time as _time
+
+    track = learner in STACKING_LEARNERS
+    tasks = []
+    for rep, splits in enumerate(split_sets):
+        for key, xs, y in targets:
+            tasks.append((rep, key, X_sets[xs], np.asarray(y, float), splits,
+                          learner, track))
+    n_rows = len(next(iter(X_sets.values())))
+    n_outer = _outer_jobs(len(tasks), n_rows, n_jobs)
+    if verbose:
+        print(f"[{label}] {len(tasks)} fit task(s) = {len(split_sets)} partition(s) x "
+              f"{len(targets)} target(s), {len(split_sets[0])} folds each; "
+              f"{n_outer} process(es) x {_INNER} thread(s), learner={learner}, "
+              f"rows={n_rows:,}", flush=True)
+
+    out = {"res": {}, "r2": {}, "base_r2": {}}
+    t_start = _time.time()
+    done = 0
+
+    def _collect(item):
+        nonlocal done
+        rep, key, res, r2, base_r2, secs = item
+        out["res"][(rep, key)] = res
+        out["r2"][(rep, key)] = r2
+        out["base_r2"][(rep, key)] = base_r2
+        done += 1
+        if verbose:
+            el = _time.time() - t_start
+            eta = el / done * (len(tasks) - done)
+            print(f"[{label}] {done:3d}/{len(tasks)}  rep {rep}  "
+                  f"{'/'.join(map(str, key)) if isinstance(key, tuple) else key}: "
+                  f"R2={r2:.3f}  ({secs/60:.1f} min; elapsed {el/60:.1f} min, "
+                  f"eta {eta/60:.1f} min)", flush=True)
+
+    if n_outer == 1:
+        for t in tasks:
+            _collect(_fit_task(t))
+    else:
+        try:   # joblib >= 1.4: results stream back as each task finishes
+            par = Parallel(n_jobs=n_outer, prefer="processes", max_nbytes="16M",
+                           return_as="generator_unordered")
+            gen = par(delayed(_fit_task)(t) for t in tasks)
+        except (TypeError, ValueError):
+            gen = Parallel(n_jobs=n_outer, prefer="processes",
+                           max_nbytes="16M")(delayed(_fit_task)(t) for t in tasks)
+        for item in gen:
+            _collect(item)
+    return out

@@ -1,0 +1,11 @@
+# Package versions recorded in run_manifest.json for the runs of the revised
+# article (release v2.0.2, runs of 4 December 2026, Python 3.11.15).
+# Install on top of environment.yml to reproduce the estimates exactly:
+#   pip install -r requirements-paper.txt
+numpy==2.4.6
+pandas==3.1.2
+scipy==1.15.3
+scikit-learn==1.9.1
+catboost==1.2.10
+econml==0.17.1
+joblib==1.6.0
