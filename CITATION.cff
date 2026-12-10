@@ -18,7 +18,7 @@ authors:
   - family-names: Berardi
     given-names: Marco
     affiliation: "CNR-IRSA, National Research Council of Italy"
-repository-code: "https://github.com/CausalML4Agri/agri-causal-enfield"
+repository-code: "https://github.com/vivekrajiitkgp/EO-based-agricultural-yield-enhancement"
 keywords:
   - causal inference
   - double machine learning
