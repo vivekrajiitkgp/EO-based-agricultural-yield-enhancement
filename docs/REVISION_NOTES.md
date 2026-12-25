@@ -18,3 +18,15 @@
 | R2.13 | thresholds, NDVI integral, learner settings, data | sensitivity runner for thresholds, sample and specification; trapezoidal integral; `learner_settings.json`; `run_manifest.json` with input checksum and package versions; archived tables | `run_proxy_sensitivity.py`, `proxies.ndvi_integral`, `run_dml.py` |
 | R1.4, R3.1 | no field data; proxy validity | WorldCereal irrigation check; optical vs radar cover; onset distribution; manuscript framing | `dml/validation.py` |
 | R2.8, R2.12 | requested citations | not related to the study design (see response letter) | none |
+
+# Second revision (release 2.1.0)
+
+| Point | Request | Change | Where |
+| --- | --- | --- | --- |
+| R1 major 1, R3.5 | irrigation association on non-imputed records; forest split drivers | records with observed ERA5-Land variables only; contrast with imputed records; forest on those records and without ERA5-Land variables; split importances | `load_parcel_data(exclude_imputed=...)`, `robustness.group_contrast`, `robustness.forest_importance`, stages `no_imputed`, `post`, `forest` |
+| R1 major 2 | NDVI integral closed on 31 May; winter cereals | outcome `ndvi_integral_may`; contrast of winter-cereal cells with a clustered test | `proxies.ndvi_integral`, stages `main`, `cereals`, `post` |
+| R1 major 3, R3.5 | larger blocks; other practices held fixed | 3, 4 and 5 km blocks, four grid origins, longer dependence lengths; other proxies in the adjustment set and in one regression | `folds.make_blocks(origin=...)`, `robustness.cluster_size_table`, `robustness.joint_plr`, stages `block3` to `block5`, `origins`, `controls` |
+| R1 major 4, R3.3 | placebo with the main learner and ten partitions, one criterion for all pairs | placebo for all 15 pairs with the stacking ensemble over ten partitions | `refutation.lead_placebo(reps=...)`, stage `lead` |
+| R1 minor 3 | geographic labels | contours and place names | `make_article_figures.py` |
+| R3.1 | covariates and the outcome period | test of the calendar; run without any covariate observed in the outcome period | `tests/test_robustness.py`, `data.OUTCOME_PERIOD_X`, stages `outcome_period`, `worldcover` |
+| R3.2 | what the irrigation proxy captures | agreement with WorldCereal before and after adjustment, by season and land cover; persistence; radar comparison; magnitude and between-season SD of the adjusted proxy | `robustness.irrigation_character`, `robustness.proxy_variation`, stages `proxy`, `variation` |

@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.1.0
+
+Robustness release for the second revision of the article (ERC-106499). The
+main estimation is unchanged: `run_paphos_v2.sh` gives the results of 2.0.2.
+
+* `run_robustness.py`, `run_paphos_robustness.sh` and `dml/robustness.py`:
+  records with observed weather only; 3, 4 and 5 km blocks and shifted grid
+  origins; irrigation with the other four proxies controlled, and all proxies
+  in one regression; no covariate from the outcome period; WorldCover-only
+  cropland; all restrictions combined; group contrasts with a clustered test;
+  within-cell slopes; standard errors on longer dependence lengths and Conley
+  errors; residual and score ranges with the main learner; agreement of the
+  irrigation proxy and of its adjusted residual with WorldCereal by season and
+  land cover; forest split drivers and forests without imputed weather.
+* Outcome `ndvi_integral_may`: NDVI integral closed on 31 May, defined on the
+  same records as the March to June integral (request with `--outcomes`).
+* `load_parcel_data`: `exclude_imputed`, `drop_x`, `control_other_treatments`,
+  `sample_query`, `crop_source="worldcover"`; the returned object flags records
+  with imputed covariates.
+* `make_blocks` and `build_design`: `origin` shifts the block grid.
+* Future-treatment placebo over several partitions with any learner
+  (`lead_placebo(reps=...)`, `run_dml.py --lead-learner --lead-reps`).
+* Stage `variation`: agreement of the adjusted irrigation proxy, of its
+  magnitude and of its between-season SD with WorldCereal (block bootstrap),
+  and the estimate without the largest residuals.
+* `make_article_figures.py`: forest plot and map figures with contours and
+  place labels. `make_article_tables.py`: table 6 and tables S11 to S14.
+* Sensitivity variant "imputation: season median" renamed to what it does,
+  whole-sample median.
+
 ## 2.0.2
 
 Release used for the revised article (ERC-106499).

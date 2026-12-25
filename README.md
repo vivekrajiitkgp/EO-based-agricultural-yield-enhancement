@@ -11,7 +11,7 @@ ENFIELD Exchange Scheme · ERATOSTHENES Centre of Excellence · CNR-IRSA
 
 <p align="center">
   <a href="https://www.youtube.com/@CausalML4Agri"><img src="https://img.shields.io/badge/YouTube-CausalML4Agri-red?logo=youtube&logoColor=white" alt="YouTube"></a>
-  <img src="https://img.shields.io/badge/version-2.0.2-informational" alt="Version 2.0.2">
+  <img src="https://img.shields.io/badge/version-2.1.0-informational" alt="Version 2.1.0">
   <img src="https://img.shields.io/badge/python-3.11-blue" alt="Python 3.11">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT licence">
 </p>
@@ -26,8 +26,9 @@ applied at 100 m in the Paphos district of Cyprus over the 2020/21 to
 > of agricultural management in a Mediterranean landscape*, Environmental
 > Research Communications (manuscript ERC-106499, revised version).
 
-The results of the revised article were produced with release **v2.0.2**;
-the submitted version used release v1.1.0.
+The main estimates of the article were produced with release v2.0.2 and its
+robustness results with release **v2.1.0**, which leaves the main estimation
+unchanged; the submitted version used release v1.1.0.
 
 Treatments and outcomes are remote-sensing proxies, not field records of
 management or harvested yield; estimates are associations between satellite
@@ -35,9 +36,9 @@ proxies under stated identification assumptions.
 
 ## Versions
 
-| | v2.0.2 (default, revised article) | v1.1.0 (submitted manuscript) |
+| | v2.1.0 (default, revised article) | v1.1.0 (submitted manuscript) |
 | --- | --- | --- |
-| Entry points | `run_pipeline.py --spec v2`, `run_dml.py`, `run_paphos_v2.sh` | `run_pipeline.py --spec legacy`, `run_dml_legacy.py` |
+| Entry points | `run_pipeline.py --spec v2`, `run_dml.py`, `run_paphos_v2.sh`, `run_robustness.py`, `run_paphos_robustness.sh`, `make_article_figures.py`, `make_article_tables.py` | `run_pipeline.py --spec legacy`, `run_dml_legacy.py` |
 | Adjustment set | harmonics of the 12 months **before** each season; weather (CHIRPS, ERA5-Land); land-cover composition (WorldCover, WorldCereal); soil; terrain; season effects; observation counts | harmonics fitted once over 2020 to 2023; soil; terrain |
 | Temporal design | treatments measured up to 15 February, outcomes from 15 February; no Sentinel-2 image enters both | overlapping windows |
 | Proxies | built in Python from exported building blocks (`dml/proxies.py`), every threshold configurable | built in Earth Engine with fixed constants |
@@ -46,7 +47,7 @@ proxies under stated identification assumptions.
 | Inference | block-clustered SEs (t with G - 1 df), cell-clustered and HC SEs alongside, wild cluster bootstrap | HC SEs |
 | Diagnostics | future-treatment placebo, block subsampling, omitted-variable robustness values with covariate-group benchmarks, E-value, permutation placebo judged on centring | 5 permutations, random covariate, 5 subsets, E-value |
 | Heterogeneity | causal forest without coordinates; BLP calibration test and sorted group effects with clustered SEs; cell-level counts | forest with coordinates |
-| Sensitivity | thresholds, sample (cropland fraction, annual crops, tree cover, winter cereals, pure cells), imputation, and the v1 proxies and adjustment set on the same rows | none |
+| Sensitivity | thresholds, sample (cropland fraction, annual crops, tree cover, winter cereals, pure cells), imputation, and the v1 proxies and adjustment set on the same rows; robustness runs on observed-weather records, larger blocks, joint adjustment, a shorter NDVI integral and the future-treatment placebo with the main learner | none |
 
 A v2 export also carries the v1 proxies (`lg_*`) and the v1 harmonics
 (`fp_*`), so both specifications can be estimated on the same rows
@@ -65,7 +66,7 @@ packages used for the article, as recorded in `run_manifest.json`
 (Python 3.11.15, scikit-learn 1.9.1, CatBoost 1.2.10, EconML 0.17.1,
 NumPy 2.4.6, pandas 3.1.2, SciPy 1.15.3, joblib 1.6.0).
 
-## Reproducing the revised article (v2.0.2)
+## Reproducing the revised article (v2.1.0)
 
 ### 1. Earth Engine export and cell-level table
 
@@ -114,7 +115,47 @@ Individual sensitivity variants can be run with
 `--only "tree cover" "winter cereals" "pure"` for the sample restrictions
 that address perennial crops and mixed cells.
 
-### 3. Where the results of the article come from
+### 3. Robustness runs
+
+```bash
+nohup ./run_paphos_robustness.sh > logs/paphos_robustness.log 2>&1 &
+tail -f logs/paphos_robustness.log
+```
+
+These use the same cell-level table, so no Earth Engine export is needed.
+The script first runs everything with histogram gradient boosting (output
+directory `..._robustness_quick`, a first look) and then with the stacking
+ensemble (`..._robustness`, the article). Finished stages are skipped on
+restart. `ROBUSTNESS.md` in the output directory collects the tables, and two
+archives (`..._results.zip`, `..._data.zip`) are written next to it.
+
+| Question | Stage | File |
+| --- | --- | --- |
+| Do the results hold where the weather covariates are observed? | `no_imputed`, `no_imputed_any`, `post` | `scenarios/no_imputed_*.csv`, `group_contrasts.csv` |
+| Which covariates drive the forest splits, and does the surface depend on imputed variables? | `forest` | `forest/importance_*.csv`, `forest/surface_*.csv`, `forest/calibration.csv` |
+| Does June matter for the NDVI integral? | outcome `ndvi_integral_may` in every stage | `scenarios/*_A.csv`, `lead_placebo_A.csv` |
+| Do results depend on block side, grid origin or assumed dependence length? | `block3`, `block4`, `block5`, `origins`, `post` | `scenarios/block*_*.csv`, `block_origins.csv`, `cluster_length.csv`, `residual_ranges_main_learner.csv` |
+| Is an association carried by another practice proxy? | `controls`, `post` | `scenarios/controls_A.csv`, `joint_regression.csv` |
+| Does the placebo verdict depend on the learner or the partition? | `lead` | `lead_placebo_A.csv`, `lead_placebo_B.csv` |
+| Does any covariate observed in the outcome period matter? | `outcome_period`, `worldcover` | `scenarios/outcome_period_A.csv`, `scenarios/worldcover_A.csv` |
+| All restrictions at once? | `combined` | `scenarios/combined_A.csv` |
+| Do persistent cell characteristics carry the association? | `post` | `within_cell.csv` |
+| What does the irrigation proxy measure, and where does the variation behind the estimate lie? | `proxy`, `variation` | `irrigation_proxy_*.csv` |
+
+The figures (forest plot and maps) and the tables of these runs are written with
+
+```bash
+python make_article_figures.py --main dml_outputs_paphos_100m_v2 \
+  --greenup dml_outputs_paphos_100m_v2_greenup \
+  --robustness dml_outputs_paphos_100m_v2_robustness \
+  --output-dir figures_article
+python make_article_tables.py --robustness dml_outputs_paphos_100m_v2_robustness \
+  --output-dir tables_article
+```
+
+`make_article_tables.py` writes table 6 and supplementary tables S11 to S14.
+
+### 4. Where the results of the article come from
 
 | Article | File (run A, and run B for green-up rate) |
 | --- | --- |
@@ -161,7 +202,7 @@ make legacy
 
 | Proxy | Definition | Data, window |
 | --- | --- | --- |
-| Irrigation | median NDVI of the dry season before sowing; in the Cypriot summer, green cropland is irrigated cropland. Variant (`--irr-mode radar`): share of rain-free consecutive Sentinel-1 acquisition pairs (same relative orbit, CHIRPS < 2 mm in between) with a VV increase of at least 3 dB | S2; 1 Jul to 1 Oct (radar variant: S1 and CHIRPS, 1 Jul to 15 Feb) |
+| Irrigation | median NDVI of the dry season before sowing; rainfed cropland is bare or senescent in the Cypriot summer, so green cropland is likely to have a water supply. Variant (`--irr-mode radar`): share of rain-free consecutive Sentinel-1 acquisition pairs (same relative orbit, CHIRPS < 2 mm in between) with a VV increase of at least 3 dB | S2; 1 Jul to 1 Oct (radar variant: S1 and CHIRPS, 1 Jul to 15 Feb) |
 | Sowing (green-up onset) | days from 1 Oct to the first acquisition with NDVI at least 0.10 above the autumn baseline (5th percentile) | S2; 1 Sep to 15 Feb |
 | Cover crop | soil cover in the dry season from radar volume scattering, VH minus VV at least -7 dB (residue, stubble or vegetation). Variant (`--cover-mode optical`): summer NDVI at least 0.25 | S1 (S2); 1 Jul to 1 Oct |
 | Fertilisation | canopy chlorophyll content index: NDRE scaled between the sample's 5th and 95th percentile NDRE envelopes at the same NDVI; same-window NDVI added to the adjustment set | S2 B8A, B5, B8, B4; 1 Jan to 15 Feb |

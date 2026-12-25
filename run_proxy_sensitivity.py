@@ -68,7 +68,7 @@ def variants():
          {"crop_source": "wintercereals", "min_cropland": 0.9, "max_tree": 0.05}),
         ("sample: annual crops and tree cover < 0.1", {},
          {"crop_source": "worldcereal", "max_tree": 0.1}),
-        ("imputation: season median", {}, {"impute": "median"}),
+        ("imputation: whole-sample median", {}, {"impute": "median"}),
         ("adjustment set: v1 (full-period harmonics, soil, terrain)", {}, {"x_spec": "legacy"}),
         ("proxies: v1 definitions, v2 adjustment set", {}, {"spec": "legacy", "x_spec": "v2",
                                                              "min_cropland": 0.5}),

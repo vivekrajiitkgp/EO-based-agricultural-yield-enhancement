@@ -48,7 +48,8 @@ import numpy as np
 import pandas as pd
 
 from dml.estimator import (main_targets, residual_pair, subset_design, set_for)
-from dml.inference import (plr_inference, permutation_null, t_interval)
+from dml.inference import (plr_inference, permutation_null, t_interval,
+                           aggregate_repeats)
 from dml.nuisance import crossfit
 from dml.sensitivity import robustness_values, benchmark_rows
 
@@ -121,12 +122,19 @@ def refit_placebo(data, design, cf_ref, learner, n=20, seed=0, n_jobs=-1, verbos
     return pd.DataFrame(rows)
 
 
-def lead_placebo(data, design, learner, ate, n_jobs=-1, verbose=True):
-    """Future-treatment placebo on seasons with a successor season."""
+def lead_placebo(data, design, learner, ate, n_jobs=-1, verbose=True, reps=1,
+                 treatments=None):
+    """
+    Future-treatment placebo on seasons with a successor season. With
+    reps > 1 the first `reps` partitions of the design are used and the
+    estimates are aggregated as in the main analysis (median over partitions,
+    split-adjusted standard error); `share_pass` is then the share of single
+    partitions that would have passed the criterion on their own.
+    """
     if data.leads is None:
         return None
     out = []
-    for t in data.T.columns:
+    for t in (treatments or data.T.columns):
         lead = data.leads[f"lead_{t}"].values
         rows = np.flatnonzero(np.isfinite(lead))
         if len(rows) < 200:
@@ -138,20 +146,31 @@ def lead_placebo(data, design, learner, ate, n_jobs=-1, verbose=True):
                                        treatments=[t])
         targets = [x for x in targets if x[0][1] != t]
         targets.append(((t, f"lead_{t}"), t, lead[rows]))
-        cf = crossfit(X_sets, targets, [sub.split_sets[0]], learner=learner,
+        n_reps = max(1, min(int(reps), len(sub.split_sets)))
+        cf = crossfit(X_sets, targets, sub.split_sets[:n_reps], learner=learner,
                       n_jobs=n_jobs, verbose=verbose, label=f"lead-{t}")
         for o in data.Y.columns:
-            u = cf["res"][(0, (t, o))]
-            v = cf["res"][(0, (t, f"lead_{t}"))]
-            inf = plr_inference(u, v, cell=data.cell_id.values[rows], block=sub.block_id)
-            lo, hi, p = t_interval(inf["theta"], inf["se_block"], inf["G_block"])
             th_main = float(ate.set_index(["treatment", "outcome"]).loc[(t, o), "theta"])
-            ok = (lo <= 0 <= hi) and abs(inf["theta"]) < 0.5 * abs(th_main)
-            out.append({"treatment": t, "outcome": o, "theta_lead": inf["theta"],
-                        "se_block": inf["se_block"], "ci_low": lo, "ci_high": hi, "p": p,
-                        "theta_main": th_main, "ratio_lead_main": inf["theta"] / th_main
+            ths, ses, single, G = [], [], [], 0
+            for r in range(n_reps):
+                inf = plr_inference(cf["res"][(r, (t, o))], cf["res"][(r, (t, f"lead_{t}"))],
+                                    cell=data.cell_id.values[rows], block=sub.block_id)
+                l1, h1, _ = t_interval(inf["theta"], inf["se_block"], inf["G_block"])
+                ths.append(inf["theta"]); ses.append(inf["se_block"]); G = inf["G_block"]
+                single.append((l1 <= 0 <= h1) and abs(inf["theta"]) < 0.5 * abs(th_main))
+            theta, se = aggregate_repeats(ths, ses)
+            lo, hi, p = t_interval(theta, se, G)
+            ci_ok = bool(lo <= 0 <= hi)
+            size_ok = bool(abs(theta) < 0.5 * abs(th_main))
+            out.append({"treatment": t, "outcome": o, "theta_lead": theta,
+                        "se_block": se, "ci_low": lo, "ci_high": hi, "p": p,
+                        "theta_main": th_main, "ratio_lead_main": theta / th_main
                         if th_main else np.nan,
-                        "n_records": int(len(rows)), "learner": learner, "consistent": bool(ok)})
+                        "theta_lead_min": float(np.min(ths)), "theta_lead_max": float(np.max(ths)),
+                        "n_reps": n_reps, "share_pass": float(np.mean(single)),
+                        "n_records": int(len(rows)), "learner": learner,
+                        "ci_includes_zero": ci_ok, "below_half_main": size_ok,
+                        "consistent": ci_ok and size_ok})
     return pd.DataFrame(out)
 
 

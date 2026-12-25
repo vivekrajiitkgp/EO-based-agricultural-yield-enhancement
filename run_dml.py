@@ -78,6 +78,11 @@ def parse_args(argv=None):
     g.add_argument("--refute-learner", default="hgb", choices=list(LEARNERS),
                    help="Learner for refits in the diagnostics (benchmarks, "
                         "subsampling, lead placebo).")
+    g.add_argument("--lead-learner", default=None, choices=list(LEARNERS),
+                   help="Learner of the future-treatment placebo (default: --refute-learner).")
+    g.add_argument("--lead-reps", type=int, default=1,
+                   help="Partitions of the future-treatment placebo; > 1 aggregates as the "
+                        "main estimate does.")
     g.add_argument("--folds", choices=["blocks", "tiles"], default="blocks")
     g.add_argument("--block-km", default="auto",
                    help="Block side in km, or 'auto' (from residual variograms).")
@@ -359,7 +364,8 @@ def main(argv=None):
             rp.to_csv(out / "robustness_placebo_refit.csv", index=False)
         lead = None
         if not a.no_lead and data.meta["season_year"].nunique() > 1:
-            lead = R.lead_placebo(data, design, a.refute_learner, ate, n_jobs=a.n_jobs)
+            lead = R.lead_placebo(data, design, a.lead_learner or a.refute_learner, ate,
+                                  n_jobs=a.n_jobs, reps=a.lead_reps)
             if lead is not None:
                 lead.to_csv(out / "robustness_lead_placebo.csv", index=False)
         subs = R.block_subsampling(data, design, a.refute_learner, n=a.n_subsets,

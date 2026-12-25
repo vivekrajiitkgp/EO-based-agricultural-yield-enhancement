@@ -37,11 +37,24 @@ LANDCOVER_X = ["lc_tree", "lc_shrub", "lc_grass", "lc_crop", "lc_built",
                "wc_wintercereals"]
 MEASUREMENT_X = ["n_peak", "n_late", "n_early", "n_fert"]
 
+# Covariates observed during or derived from the outcome period (15 Feb to
+# 30 Jun): late-season weather, observation counts of the outcome windows,
+# and the WorldCereal 2021 fractions, whose input year contains the 2021
+# outcome window. None is a vegetation index of the outcome window, and no
+# phenological covariate is in this list (harmonics end on 30 June BEFORE the
+# season). drop_x=OUTCOME_PERIOD_X removes them all.
+OUTCOME_PERIOD_X = ["prcp_late", "tmean_late", "tmax_late", "gdd_late", "pet_late",
+                    "cwb_late", "n_peak", "n_late", "wc_tempcrops", "wc_wintercereals"]
+# Variables from ERA5-Land, the only group with a coastal gap
+ERA5_X = ["tmean_early", "tmean_late", "tmax_late", "gdd_early", "gdd_late",
+          "pet_early", "pet_late", "cwb_early", "cwb_late", "swvl1_sep"]
+CONTROL_PREFIX = "ctl_"
+
 _FIELDS = ["X", "T", "Y", "coords", "meta", "df_raw",
            "cell_id", "x_groups", "extra_x", "leads",
            "flow", "missingness", "imputation", "proxy_info",
-           "spec", "x_spec", "binary"]
-ParcelData = namedtuple("ParcelData", _FIELDS, defaults=(None,) * 11)
+           "spec", "x_spec", "binary", "imputed"]
+ParcelData = namedtuple("ParcelData", _FIELDS, defaults=(None,) * 12)
 
 
 def _is_v2_table(df):
@@ -72,7 +85,9 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
                      proxy_spec=None, min_cropland=None, max_water=0.5,
                      scale_X=True, impute="spatial", max_rows=None, seed=42,
                      verbose=True, df=None, outcomes=None,
-                     crop_source="max", max_tree=None):
+                     crop_source="max", max_tree=None, exclude_imputed=None,
+                     drop_x=None, control_other_treatments=False,
+                     sample_query=None):
     """
     Parameters
     ----------
@@ -96,7 +111,21 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
         outcomes to be observed, so an outcome with a seasonal data gap
         (greenup_rate) does not remove rows from the other outcomes. Names
         not defined by the chosen spec are ignored; if none match, all
-        outcomes of the spec are kept.
+        outcomes of the spec are kept. "ndvi_integral_may" (1 March to
+        31 May) is available on request only.
+    exclude_imputed : None | "era5" | "any"
+        Drop records whose ERA5-Land covariates ("era5"), or any adjustment
+        covariate ("any"), are missing and would be imputed.
+    drop_x : list of str, optional
+        Columns left out of the adjustment set (e.g. OUTCOME_PERIOD_X).
+    control_other_treatments : bool
+        Add the other treatment proxies to the adjustment set of each
+        treatment (joint adjustment). Several of them are measured after the
+        dry season, so for the irrigation proxy they are possible mediators
+        and the estimate is a controlled direct association.
+    sample_query : str, optional
+        pandas query on the input columns applied after the cropland
+        restriction (e.g. "wc_wintercereals < 0.5").
     """
     x_spec = x_spec or spec
     if df is None:
@@ -129,7 +158,8 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
 
     # --- proxies --------------------------------------------------------
     if spec == "v2":
-        T, Y, info = P.build_v2(df, proxy_spec)
+        extra_y = [o for o in (outcomes or []) if o in P.V2_EXTRA_OUTCOMES]
+        T, Y, info = P.build_v2(df, proxy_spec, extra_outcomes=extra_y)
         extra = {k: v for k, v in P.TREATMENT_EXTRA_X.items()
                  if (proxy_spec or P.ProxySpec()).fert_condition_on_ndvi}
         binary = sorted(P.BINARY_TREATMENTS)
@@ -155,6 +185,23 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
                                      max_water=max_water, max_rows=max_rows,
                                      seed=seed, verbose=verbose,
                                      crop_source=crop_source, max_tree=max_tree)
+    if sample_query:
+        keep = df.eval(sample_query).fillna(False).astype(bool)
+        df = df[keep]
+        T, Y = T.loc[df.index], Y.loc[df.index]
+        flow = _append_flow(flow, f"sample query: {sample_query}", df)
+    if exclude_imputed:
+        cols = [c for c in _imputable_columns(df, x_spec) if c not in (drop_x or [])]
+        if exclude_imputed == "era5":
+            cols = [c for c in cols if c in ERA5_X]
+        elif exclude_imputed != "any":
+            raise ValueError("exclude_imputed must be None, 'era5' or 'any'")
+        ok = df[cols].notna().all(axis=1)
+        df = df[ok]
+        T, Y = T.loc[df.index], Y.loc[df.index]
+        flow = _append_flow(flow, f"no imputed covariate ({exclude_imputed})", df)
+        if verbose:
+            print(f"[data] exclude_imputed={exclude_imputed}: {len(df):,} records kept")
     cell_id = make_cell_id(df)
     leads = leads_all.loc[df.index]
 
@@ -165,11 +212,23 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
                                 for s in seasons[1:]}, index=df.index)
         df = pd.concat([df, dummies], axis=1)
     groups = _x_groups(df, x_spec, seasons)
+    if drop_x:
+        groups = {g: [c for c in cols if c not in set(drop_x)] for g, cols in groups.items()}
+        groups = {g: cols for g, cols in groups.items() if cols}
+    if control_other_treatments:
+        ctl = pd.DataFrame({CONTROL_PREFIX + t: T[t].astype(float) for t in T}, index=df.index)
+        df = pd.concat([df, ctl], axis=1)
+        extra = {t: list(extra.get(t, [])) + [CONTROL_PREFIX + o for o in T if o != t]
+                 for t in T}
     x_cols = [c for g in groups.values() for c in g]
     extra_cols = sorted({c for v in extra.values() for c in v})
     X = df[x_cols + [c for c in extra_cols if c not in x_cols]].astype(float)
 
     miss = missingness_report(X, df["season_year"])
+    era = [c for c in ERA5_X if c in X]
+    imputed = pd.DataFrame({
+        "era5": X[era].isna().any(axis=1) if era else False,
+        "any": X.isna().any(axis=1)}, index=X.index).astype(bool)
     if impute == "spatial":
         X, imp = spatial_impute(X, df["longitude"].values, df["latitude"].values,
                                 df["season_year"].values)
@@ -208,7 +267,20 @@ def load_parcel_data(csv_path, spec="v2", x_spec=None, season_year=None,
                       cell_id=cell_id, x_groups=groups, extra_x=extra,
                       leads=leads, flow=flow, missingness=miss,
                       imputation=imp, proxy_info=info, spec=spec,
-                      x_spec=x_spec, binary=binary)
+                      x_spec=x_spec, binary=binary, imputed=imputed)
+
+
+def _append_flow(flow, step, df):
+    row = {"step": step, "rows": int(len(df)),
+           "unique_cells": int(make_cell_id(df).nunique()) if len(df) else 0}
+    if "season_year" in df:
+        for s, n in df["season_year"].value_counts().sort_index().items():
+            row[f"rows_{int(s)}"] = int(n)
+    return pd.concat([flow, pd.DataFrame([row])], ignore_index=True).fillna(0)
+
+
+def _imputable_columns(df, x_spec):
+    return [c for g in _x_groups(df, x_spec, [0]).values() for c in g if c in df]
 
 
 def base_x_columns(data):

@@ -1,5 +1,6 @@
 # Package versions recorded in run_manifest.json for the runs of the revised
-# article (release v2.0.2, runs of 4 December 2026, Python 3.11.15).
+# article (main runs: release v2.0.2, 4 December 2026, Python 3.11.15; the
+# robustness runs of release v2.1.0 use the same environment).
 # Install on top of environment.yml to reproduce the estimates exactly:
 #   pip install -r requirements-paper.txt
 numpy==2.4.6

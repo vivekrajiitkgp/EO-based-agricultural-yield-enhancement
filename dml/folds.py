@@ -222,14 +222,17 @@ def local_xy_km(lon, lat):
     return x, y
 
 
-def make_blocks(lon, lat, block_km):
+def make_blocks(lon, lat, block_km, origin=(0.0, 0.0)):
     """
     Square blocks of side block_km. Returns (block_id, bi, bj): a compact
-    integer id per row and the block's column and row index.
+    integer id per row and the block's column and row index. `origin` shifts
+    the block grid by a fraction of the block side in x and y (0 <= f < 1),
+    to check that results do not depend on where the grid starts.
     """
     x, y = local_xy_km(lon, lat)
-    bi = np.floor((x - x.min()) / block_km).astype(int)
-    bj = np.floor((y - y.min()) / block_km).astype(int)
+    ox, oy = (float(f) % 1.0 for f in origin)
+    bi = np.floor((x - x.min()) / block_km + ox).astype(int)
+    bj = np.floor((y - y.min()) / block_km + oy).astype(int)
     key = bi * 100_000 + bj
     block_id = pd.factorize(key)[0]
     return block_id, bi, bj

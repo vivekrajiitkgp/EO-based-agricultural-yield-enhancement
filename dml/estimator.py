@@ -43,10 +43,10 @@ Design = namedtuple("Design", ["split_sets", "fold_sets", "block_id", "bi", "bj"
 
 
 def build_design(data, block_km=2.0, k=5, n_reps=5, seed=0, buffer_blocks=0,
-                 folds="blocks", grid_rows=4, grid_cols=6):
+                 folds="blocks", grid_rows=4, grid_cols=6, origin=(0.0, 0.0)):
     lon = data.coords["longitude"].values
     lat = data.coords["latitude"].values
-    block_id, bi, bj = make_blocks(lon, lat, block_km)
+    block_id, bi, bj = make_blocks(lon, lat, block_km, origin=origin)
     if folds == "tiles":
         sp = tile_splits(data.coords, grid_rows, grid_cols)
         fold = np.empty(len(lon), int)
@@ -120,8 +120,14 @@ def residual_pair(cf, rep, data, treatment, outcome, add=False):
 # Main effects
 # ---------------------------------------------------------------------------
 
-def fit_main(data, design, learner="stacking4h", n_jobs=-1, verbose=True):
-    X_sets, targets = main_targets(data)
+def fit_main(data, design, learner="stacking4h", n_jobs=-1, verbose=True,
+             treatments=None, extra_targets=()):
+    """
+    extra_targets: further (key, x_set_name, y) targets fitted with the same
+    partitions, e.g. the fertilisation proxy on the common adjustment set.
+    """
+    X_sets, targets = main_targets(data, treatments=treatments)
+    targets = list(targets) + list(extra_targets)
     return crossfit(X_sets, targets, design.split_sets, learner=learner,
                     n_jobs=n_jobs, verbose=verbose, label="nuisance")
 
@@ -148,12 +154,13 @@ def nuisance_summary(data, cf, n_reps):
     return agg, long
 
 
-def effects_table(data, cf, design, alpha=0.05, wcb_draws=1999, verbose=True):
+def effects_table(data, cf, design, alpha=0.05, wcb_draws=1999, verbose=True,
+                  treatments=None):
     cell = data.cell_id.values
     block = design.block_id
     n_reps = len(design.split_sets)
     rows, per_rep = [], []
-    for t in data.T.columns:
+    for t in (treatments or data.T.columns):
         for o in data.Y.columns:
             th, se_b, se_c, se_h, gb, gc, vshare, wcb = [], [], [], [], [], [], [], []
             for r in range(n_reps):

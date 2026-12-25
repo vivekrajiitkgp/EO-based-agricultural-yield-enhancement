@@ -76,6 +76,10 @@ def restrict_sample(df, T, Y, min_cropland=0.5, max_water=0.5,
             # annual (temporary) crops only: excludes orchards, vineyards, olives
             crop = df["wc_tempcrops"].astype(float).fillna(0)
             label = f"WorldCereal temporary-crop fraction >= {min_cropland}"
+        elif crop_source == "worldcover":
+            # WorldCover 2020 only: no use of the 2021 WorldCereal map
+            crop = df["lc_crop"].astype(float).fillna(0)
+            label = f"WorldCover cropland fraction >= {min_cropland}"
         else:
             crop = np.fmax(df["lc_crop"].astype(float).fillna(0),
                            df["wc_tempcrops"].astype(float).fillna(0))

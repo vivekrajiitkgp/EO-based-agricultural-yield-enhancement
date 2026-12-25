@@ -61,7 +61,10 @@ from bands import (LATE_MONTHS, LATE_MONTH_MIDDAY, LATE_WINDOW_DAYS,
 V2_TREATMENTS = ["irrigation_proxy", "sowing_onset", "cover_crop_proxy",
                  "fertilisation_proxy", "rotation_proxy"]
 V2_OUTCOMES = ["peak_evi", "ndvi_integral", "greenup_rate"]
+# Built only when named in outcomes= (sensitivity of the integral window)
+V2_EXTRA_OUTCOMES = ["ndvi_integral_may"]
 BINARY_TREATMENTS = {"cover_crop_proxy"}
+MAY_WINDOW_DAYS = 92.0               # 1 March to 31 May
 
 # Covariates added to the adjustment set for one treatment only. For the
 # CCCI proxy, NDVI of the same window is held fixed so that the remaining
@@ -262,16 +265,25 @@ def _interp_rows(V, t):
     return out
 
 
-def ndvi_integral(df, spec):
-    t = np.array([LATE_MONTH_MIDDAY[m] for m in LATE_MONTHS])
-    V = np.column_stack([df[f"ndvi_m{m:02d}"].astype(float) for m in LATE_MONTHS])
+def ndvi_integral(df, spec, months=None, window_days=None, min_months=None):
+    """
+    Trapezoidal integral of the monthly NDVI medians. Default: March to June
+    over the 122 days from 1 March to 30 June. months=[3, 4, 5] with
+    window_days=92 closes the window on 31 May, the last day of the peak EVI
+    window, so that no June (post-harvest) observation enters. min_months
+    is the smallest number of monthly medians required (default: from spec).
+    """
+    months = months or LATE_MONTHS
+    window_days = LATE_WINDOW_DAYS if window_days is None else float(window_days)
+    t = np.array([LATE_MONTH_MIDDAY[m] for m in months])
+    V = np.column_stack([df[f"ndvi_m{m:02d}"].astype(float) for m in months])
     n_ok = np.isfinite(V).sum(axis=1)
     F = _interp_rows(V, t)
-    x = np.concatenate([[0.0], t, [LATE_WINDOW_DAYS]])
+    x = np.concatenate([[0.0], t, [window_days]])
     Y = np.column_stack([F[:, 0], F, F[:, -1]])
     trapz = getattr(np, "trapezoid", None) or np.trapz
     val = trapz(Y, x, axis=1)
-    val[n_ok < spec.integral_min_months] = np.nan
+    val[n_ok < (spec.integral_min_months if min_months is None else min_months)] = np.nan
     return pd.Series(val, index=df.index)
 
 
@@ -295,7 +307,7 @@ def greenup_rate(df, spec):
 # Assembly
 # ---------------------------------------------------------------------------
 
-def build_v2(df, spec=None):
+def build_v2(df, spec=None, extra_outcomes=()):
     """
     Return (T, Y, info): treatment and outcome DataFrames with the v2
     definitions, and a dict with the CCCI envelope and missingness counts.
@@ -317,6 +329,12 @@ def build_v2(df, spec=None):
     Y["peak_evi"] = peak_evi(df, spec)
     Y["ndvi_integral"] = ndvi_integral(df, spec)
     Y["greenup_rate"] = greenup_rate(df, spec)
+    if "ndvi_integral_may" in extra_outcomes:
+        # one month fewer than the March to June integral requires, so that
+        # both outcomes are defined on exactly the same records
+        Y["ndvi_integral_may"] = ndvi_integral(
+            df, spec, months=[3, 4, 5], window_days=MAY_WINDOW_DAYS,
+            min_months=max(1, spec.integral_min_months - 1))
 
     info = {"spec": spec.as_dict(), "ccci_envelope": params,
             "onset_censored_share": float(np.mean(T["sowing_onset"] >= ONSET_CENSOR_DAY)),
